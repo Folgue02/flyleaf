@@ -4,6 +4,7 @@
 //! - `book`     the CRDT document (chapters, pages, elements, versions) and storage
 //! - `canvas`   the page surface: painting, tools, selection, text editing
 //! - `editor`   the editor screen around the canvas (outline, tools, chat)
+//! - `flood`    the flood fill behind the paint bucket
 //! - `render`   pictures of pages, drawn without a window
 //! - `mcp`      `flyleaf mcp`: lets AI assistants read books
 //! - `assistants` one-click connection to assistant apps
@@ -26,6 +27,7 @@ mod book;
 mod canvas;
 mod editor;
 mod export;
+mod flood;
 mod i18n;
 mod keys;
 mod library;

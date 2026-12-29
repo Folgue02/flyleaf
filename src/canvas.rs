@@ -12,6 +12,7 @@ use egui::{
 use egui_phosphor::regular as icons;
 
 use crate::book::{Book, Element, Kind, new_id};
+use crate::flood::{self, Barrier};
 use crate::i18n::t;
 use crate::keys::{Action, Keymap, Layout};
 use crate::theme::{self, Palette, font, page_font, pal};
@@ -264,6 +265,22 @@ pub fn note_ink(paper: Color32) -> Color32 {
     if light < 115_000 { Color32::from_rgb(0xF5, 0xF5, 0xF5) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) }
 }
 
+/// What a click with the paint bucket does.
+struct Pour {
+    /// The element that is coloured as a whole.
+    whole: Option<String>,
+    /// The area around the point; coloured by itself if there is no `whole`.
+    area: Option<flood::Area>,
+    /// Where the coloured area goes in the stack.
+    z: f64,
+}
+
+impl Pour {
+    fn works(&self, has_color: bool) -> bool {
+        self.whole.is_some() || (has_color && self.area.as_ref().is_some_and(|area| area.enclosed))
+    }
+}
+
 pub struct Canvas {
     pub tool: Tool,
     /// The tool as of the last frame, to notice a switch.
@@ -290,6 +307,9 @@ pub struct Canvas {
     cache_rev: u64,
     textures: HashMap<String, Option<TextureHandle>>,
     last_rect: Rect,
+    /// The last thing found out for the bucket's cursor, and for which state
+    /// of which page.
+    poured: Option<(u64, String, Pour)>,
 }
 
 impl Default for Canvas {
@@ -317,6 +337,7 @@ impl Default for Canvas {
             cache_rev: 0,
             textures: HashMap::new(),
             last_rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
+            poured: None,
         }
     }
 }
@@ -349,12 +370,57 @@ fn stroke_points(el: &Element) -> Vec<Pos2> {
     el.points.iter().map(|n| pos2(el.x + n[0] * el.w, el.y + n[1] * el.h)).collect()
 }
 
-/// Whether a freehand line comes back to where it started, near enough to look
-/// like the outline of something.
-fn is_closed(pts: &[Pos2]) -> bool {
+/// Whether a freehand line can hold a fill of its own: its ends meet, or it is
+/// an area left by the paint bucket, which has no line at all.
+fn is_closed(el: &Element) -> bool {
+    if el.width == 0.0 {
+        return true;
+    }
+    let pts = stroke_points(el);
     let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return false };
     let length: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-    pts.len() >= 4 && first.distance(*last) <= length * 0.15
+    let gap = first.distance(*last);
+    pts.len() >= 4 && gap <= el.width * 1.5 + 4.0 && gap <= length * 0.15
+}
+
+/// The fill of an element, if it has one that shows.
+pub fn shown_fill(el: &Element) -> Option<Color32> {
+    el.fill.filter(|_| el.kind != Kind::Stroke || is_closed(el))
+}
+
+/// Whether nothing below shows through the inside of this element.
+fn is_solid(el: &Element) -> bool {
+    match el.kind {
+        Kind::Rect | Kind::Ellipse | Kind::Diamond | Kind::Stroke => {
+            shown_fill(el).is_some_and(|f| f.is_opaque())
+        }
+        Kind::Line | Kind::Arrow | Kind::Text => false,
+        _ => true,
+    }
+}
+
+/// The edge of an element, in page coordinates.
+fn edge_of(el: &Element) -> Vec<Pos2> {
+    let r = el.rect();
+    match el.kind {
+        Kind::Line | Kind::Arrow => vec![pos2(el.x, el.y), pos2(el.x + el.w, el.y + el.h)],
+        Kind::Stroke if el.width == 0.0 => stroke_points(el),
+        Kind::Stroke => smooth(&stroke_points(el)),
+        Kind::Ellipse => (0..64)
+            .map(|i| {
+                let (sin, cos) = (i as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+                r.center() + vec2(cos * r.width(), sin * r.height()) / 2.0
+            })
+            .collect(),
+        Kind::Diamond => rounded_polygon(
+            &[r.center_top(), r.right_center(), r.center_bottom(), r.left_center()],
+            corner(r),
+        ),
+        _ => rounded_polygon(
+            &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
+            corner(r),
+        ),
+    }
 }
 
 /// Whether a point is inside the outline, whose ends are taken as joined.
@@ -374,7 +440,7 @@ fn winds_around(outline: &[Pos2], p: Pos2) -> bool {
 
 /// Whether the paint bucket works on this element.
 fn fillable(el: &Element) -> bool {
-    el.kind.takes_fill() || (el.kind == Kind::Stroke && is_closed(&stroke_points(el)))
+    el.kind.takes_fill() || (el.kind == Kind::Stroke && is_closed(el))
 }
 
 /// Whether a point is inside what a fill would colour.
@@ -393,28 +459,34 @@ fn inside(el: &Element, p: Pos2) -> bool {
 /// Colour the inside of a freehand outline: slices between the heights of its
 /// points, which never overlap, so see-through colours stay even.
 fn paint_inside(painter: &Painter, outline: &[Pos2], color: Color32) {
-    const MOST: usize = 240;
-    let every = outline.len().div_ceil(MOST).max(1);
-    let pts: Vec<Pos2> = outline.iter().copied().step_by(every).collect();
-    let mut heights: Vec<f32> = pts.iter().map(|p| p.y).collect();
+    let mut heights: Vec<f32> = outline.iter().map(|p| p.y).collect();
     heights.sort_by(f32::total_cmp);
     heights.dedup_by(|a, b| *a - *b < 0.01);
+    // Every side with its upper end first, and whether it was going down.
+    let mut sides: Vec<(Pos2, Pos2, i32)> = (0..outline.len())
+        .map(|i| (outline[i], outline[(i + 1) % outline.len()]))
+        .map(|(a, b)| if a.y <= b.y { (a, b, 1) } else { (b, a, -1) })
+        .collect();
+    sides.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    let mut waiting = sides.into_iter().peekable();
+    let mut active: Vec<(Pos2, Pos2, i32)> = Vec::new();
     let clip = painter.clip_rect();
     let mut mesh = egui::Mesh::default();
     let mut edges: Vec<(f32, f32, i32)> = Vec::new();
     for band in heights.windows(2) {
         let (top, bottom) = (band[0], band[1]);
+        let middle = (top + bottom) / 2.0;
+        while let Some(side) = waiting.next_if(|side| side.0.y <= middle) {
+            active.push(side);
+        }
+        active.retain(|side| side.1.y > middle);
         if bottom < clip.top() || top > clip.bottom() {
             continue;
         }
-        let middle = (top + bottom) / 2.0;
         edges.clear();
-        for (i, a) in pts.iter().enumerate() {
-            let b = pts[(i + 1) % pts.len()];
-            if (a.y <= middle) != (b.y <= middle) {
-                let x = |y: f32| a.x + ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0) * (b.x - a.x);
-                edges.push((x(top), x(bottom), if b.y > a.y { 1 } else { -1 }));
-            }
+        for (a, b, turn) in &active {
+            let x = |y: f32| a.x + ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0) * (b.x - a.x);
+            edges.push((x(top), x(bottom), *turn));
         }
         edges.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
         let mut winding = 0;
@@ -438,9 +510,9 @@ fn paint_inside(painter: &Painter, outline: &[Pos2], color: Color32) {
     painter.add(Shape::mesh(mesh));
 }
 
-/// The cursor of the paint bucket: a tipped bucket with a drop of its colour
-/// running out. The end of the drop is the point that gets filled. Faded where
-/// there is nothing to fill; a struck-out drop takes fills away.
+/// The bucket beside the cross of the paint bucket's cursor, with a drop of its
+/// colour. Faded where there is nothing to fill; a struck-out drop takes fills
+/// away.
 fn paint_bucket(ctx: &egui::Context, at: Pos2, color: Option<Color32>, works: bool) {
     let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("bucket-cursor"));
     let mut painter = ctx.layer_painter(layer);
@@ -448,7 +520,7 @@ fn paint_bucket(ctx: &egui::Context, at: Pos2, color: Option<Color32>, works: bo
         painter.multiply_opacity(0.45);
     }
     let dark = Color32::from_rgb(0x20, 0x20, 0x20);
-    let spot = |x: f32, y: f32| at + vec2(x, y);
+    let spot = |x: f32, y: f32| at + vec2(30.0, 34.0) + vec2(x, y);
     // Dark lines inside a white rim show up on any page.
     let rim = Stroke::new(3.5, Color32::WHITE);
     let line = Stroke::new(1.4, dark);
@@ -489,7 +561,7 @@ fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
             }
             let pts = stroke_points(el);
             pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach)
-                || (el.fill.is_some() && winds_around(&pts, p))
+                || (shown_fill(el).is_some() && winds_around(&pts, p))
         }
         _ => el.rect().expand(tol).contains(p),
     }
@@ -601,30 +673,119 @@ impl Canvas {
             if fillable(el) && best.is_none_or(|b| el.rect().area() < b.rect().area()) {
                 best = Some(el);
             }
-            let solid = match el.kind {
-                Kind::Rect | Kind::Ellipse | Kind::Diamond | Kind::Stroke => {
-                    el.fill.is_some_and(|f| f.is_opaque())
-                }
-                Kind::Line | Kind::Arrow | Kind::Text => false,
-                _ => true,
-            };
-            if solid {
+            if is_solid(el) {
                 break;
             }
         }
         best
     }
 
+    /// Work out what a click with the paint bucket does. `None` when the point
+    /// is on a line or on something that takes no paint.
+    fn plan_pour(&self, p: Pos2) -> Option<Pour> {
+        let target = self.fill_target(p);
+        if let Some(el) = target.filter(|el| el.kind == Kind::Note || el.kind.is_widget()) {
+            return Some(Pour { whole: Some(el.id.clone()), area: None, z: 0.0 });
+        }
+        // What is being painted on, if not the page itself.
+        let ground = self.elements.iter().rposition(|el| is_solid(el) && inside(el, p));
+        if ground.is_some_and(|i| self.elements[i].kind.is_widget() && !self.elements[i].kind.takes_fill()) {
+            return None;
+        }
+        let limit = ground.map(|i| edge_of(&self.elements[i]));
+        let mut barriers = Vec::new();
+        for (i, el) in self.elements.iter().enumerate().skip(ground.unwrap_or(0)) {
+            let unlined = el.kind == Kind::Text || (el.kind == Kind::Stroke && el.width == 0.0);
+            if unlined {
+                continue;
+            }
+            let mut line = edge_of(el);
+            if !matches!(el.kind, Kind::Line | Kind::Arrow | Kind::Stroke) {
+                line.extend(line.first().copied());
+            }
+            let below = ground == Some(i);
+            barriers.push(Barrier { line, width: el.width.max(0.5), below });
+        }
+        let Some(area) = flood::area_at(p, &barriers, limit.as_deref()) else {
+            // Too small a shape to find room in, or right on its line.
+            let shape = target.filter(|el| el.kind != Kind::Stroke)?;
+            return Some(Pour { whole: Some(shape.id.clone()), area: None, z: 0.0 });
+        };
+        // Colour the shape itself when nothing divides it, so that the fill
+        // stays with it when it is moved.
+        let whole = target.filter(|el| {
+            let tolerance = if el.kind == Kind::Stroke { 0.02 } else { 0.05 };
+            area.enclosed && area.is_inside_of(&edge_of(el), tolerance)
+        });
+        // Directly on the ground, below the lines around the area.
+        let z = match ground {
+            Some(i) => {
+                let z = self.elements[i].z;
+                self.elements.get(i + 1).map_or(z + 1.0, |next| (z + next.z) / 2.0)
+            }
+            None => self.elements.first().map_or(0.0, |el| el.z - 1.0),
+        };
+        let whole = whole.map(|el| el.id.clone());
+        let area = if area.enclosed && whole.is_none() {
+            area.refined(p, &barriers, limit.as_deref())
+        } else {
+            area
+        };
+        Some(Pour { whole, area: Some(area), z })
+    }
+
+    /// Whether the paint bucket does something here, for its cursor.
+    fn can_pour(&mut self, p: Pos2, still: bool) -> bool {
+        let same_page = |known: &(u64, String, Pour)| known.0 == self.cache_rev && known.1 == self.cache_page;
+        let known = self.poured.as_ref().filter(|known| same_page(known));
+        if let Some((_, _, pour)) = known {
+            if pour.area.as_ref().is_some_and(|area| area.contains(p)) {
+                return pour.works(self.fill.is_some());
+            }
+        }
+        // Finding out takes a moment, so not while the pointer is on its way.
+        if !still {
+            return true;
+        }
+        let Some(pour) = self.plan_pour(p) else { return false };
+        let works = pour.works(self.fill.is_some());
+        self.poured = Some((self.cache_rev, self.cache_page.clone(), pour));
+        works
+    }
+
     /// Empty the paint bucket at a point.
     fn pour(&mut self, book: &mut Book, page: &str, at: Pos2) {
-        let Some(mut el) = self.fill_target(at).cloned() else { return };
-        let see_through = self.see_through && el.kind != Kind::Note;
-        let fill = self.fill.map(|c| fill_ink(c, see_through));
-        if el.fill != fill {
-            el.fill = fill;
-            book.put_element(page, &el);
+        let Some(pour) = self.plan_pour(at) else { return };
+        if let Some(mut el) = pour.whole.as_ref().and_then(|id| self.find(id)).cloned() {
+            let see_through = self.see_through && el.kind != Kind::Note;
+            let fill = self.fill.map(|c| fill_ink(c, see_through));
+            if el.fill == fill {
+                return;
+            }
+            if fill.is_none() && el.kind == Kind::Stroke && el.width == 0.0 {
+                // Nothing is left of an area without its paint.
+                book.delete_element(page, &el.id);
+            } else {
+                el.fill = fill;
+                book.put_element(page, &el);
+            }
             self.commit(book, page);
+            return;
         }
+        let (Some(color), Some(area)) = (self.fill, pour.area.filter(|area| area.enclosed)) else { return };
+        let outline = area.outline();
+        if outline.len() < 3 {
+            return;
+        }
+        let mut el = self.stroke_element(&outline);
+        el.width = 0.0;
+        el.stroke = color;
+        el.fill = Some(fill_ink(color, self.see_through));
+        el.z = pour.z;
+        el.parent = self.container_at(&el, &[]);
+        book.put_element(page, &el);
+        self.commit(book, page);
+        self.fix_stacking(book, page);
     }
 
     /// Centre of what is currently on screen, in page coordinates.
@@ -1310,16 +1471,17 @@ impl Canvas {
 
         if resp.hovered() || resp.dragged() {
             let hover = resp.hover_pos().map(|s| view.w(s));
-            let mut icon = self.cursor_icon(&resp, panning, hover, tol);
-            // Systems have no paint bucket among their cursors, so that one is
-            // drawn here in place of theirs.
-            if icon == CursorIcon::None {
-                match resp.hover_pos() {
-                    Some(at) => {
-                        let works = self.fill_target(view.w(at)).is_some();
-                        paint_bucket(&ctx, at, self.fill.map(|c| adapt(c, p.dark)), works);
+            let icon = self.cursor_icon(&resp, panning, hover, tol);
+            // The cross marks the point; the bucket beside it is drawn here,
+            // as systems have none among their cursors.
+            if self.tool == Tool::Fill && icon == CursorIcon::Crosshair {
+                if let Some(at) = resp.hover_pos() {
+                    let still = ctx.input(|i| i.pointer.delta() == Vec2::ZERO);
+                    if !still {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
                     }
-                    None => icon = CursorIcon::Default,
+                    let works = self.can_pour(view.w(at), still);
+                    paint_bucket(&ctx, at, self.fill.map(|c| adapt(c, p.dark)), works);
                 }
             }
             ctx.set_cursor_icon(icon);
@@ -1773,8 +1935,6 @@ impl Canvas {
             Tool::Text => CursorIcon::Text,
             // The eraser shows when it is over something it would remove.
             Tool::Eraser if over.is_some() => CursorIcon::NotAllowed,
-            // Drawn by the canvas itself.
-            Tool::Fill => CursorIcon::None,
             Tool::Pan => CursorIcon::Grab,
             _ => CursorIcon::Crosshair,
         }
@@ -1924,7 +2084,7 @@ fn paint_element(
     }
     let zoom = view.zoom;
     let ink = adapt(el.stroke, p.dark);
-    let fill = el.fill.map(|c| adapt(c, p.dark));
+    let fill = shown_fill(el).map(|c| adapt(c, p.dark));
     let line = Stroke::new((el.width * zoom).max(0.5), ink);
     let size = (el.font * zoom).clamp(1.0, 300.0);
     let text = if skip_text { "" } else { el.text.as_str() };
@@ -1967,9 +2127,15 @@ fn paint_element(
         Kind::Stroke => {
             let pts: Vec<Pos2> = stroke_points(el).into_iter().map(|w| view.s(w)).collect();
             if let Some(fill) = fill {
-                paint_inside(painter, &smooth(&pts), fill);
+                if el.width == 0.0 {
+                    paint_inside(painter, &pts, fill);
+                } else {
+                    paint_inside(painter, &smooth(&pts), fill);
+                }
             }
-            paint_pencil(painter, &pts, line.width, line.color);
+            if el.width > 0.0 {
+                paint_pencil(painter, &pts, line.width, line.color);
+            }
         }
         Kind::Text => {
             if !text.is_empty() && size >= 3.0 {
@@ -2185,7 +2351,7 @@ fn paint_cursor(painter: &Painter, at: Pos2, name: &str, color: Color32) {
 /// Round off a polyline (in screen space) with a Catmull-Rom spline. Only
 /// segments long enough to look angular get extra points, so this costs
 /// nothing in storage and little at paint time.
-fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
+pub fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
     if pts.len() < 3 {
         return pts.to_vec();
     }
@@ -2212,105 +2378,10 @@ fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
     out
 }
 
-/// A freehand line as points with half the line's width at each: it starts
-/// thin, swells to `width` and thins out again, like a pencil touching down
-/// and lifting off.
-pub fn pencil(pts: &[Pos2], width: f32) -> Vec<(Pos2, f32)> {
-    const TIP: f32 = 0.22;
-    let mut path = smooth(pts);
-    path.dedup_by(|a, b| a.distance(*b) < 0.05);
-    let total: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
-    // Short strokes keep some full-width line in the middle.
-    let taper = (width * 6.0).min(total * 0.35);
-    let half_at = |along: f32| {
-        let from_end = along.min(total - along).max(0.0);
-        let t = if taper > 0.0 { (from_end / taper).min(1.0) } else { 1.0 };
-        width / 2.0 * (TIP + (1.0 - TIP) * (t * std::f32::consts::FRAC_PI_2).sin())
-    };
-    let Some(first) = path.first() else { return Vec::new() };
-    let mut out = vec![(*first, half_at(0.0))];
-    let mut along = 0.0;
-    for w in path.windows(2) {
-        let length = w[0].distance(w[1]);
-        // Finer steps where the width changes.
-        let changing = along < taper || along + length > total - taper;
-        let steps = if changing { (length / (taper / 12.0).max(1.0)).ceil().clamp(1.0, 48.0) } else { 1.0 };
-        for i in 1..=steps as usize {
-            let t = i as f32 / steps;
-            out.push((w[0].lerp(w[1], t), half_at(along + length * t)));
-        }
-        along += length;
-    }
-    out
-}
-
-/// Paint a freehand line with soft, tapered ends.
+/// Paint a freehand line.
 fn paint_pencil(painter: &Painter, pts: &[Pos2], width: f32, color: Color32) {
-    let line = pencil(pts, width);
-    let (Some(first), Some(last)) = (line.first(), line.last()) else { return };
-    if line.len() < 2 {
-        painter.circle_filled(first.0, width / 2.0, color);
-        return;
-    }
-    // One strip per run without sharp turns; a dot rounds off each turn.
-    let mut dots = vec![*first, *last];
-    let mut mesh = egui::Mesh::default();
-    let feather = 0.5 / painter.ctx().pixels_per_point();
-    let direction = |i: usize| (line[i + 1].0 - line[i].0).normalized();
-    for i in 0..line.len() {
-        let (at, half) = line[i];
-        let before = (i > 0).then(|| direction(i - 1));
-        let after = (i + 1 < line.len()).then(|| direction(i));
-        match (before, after) {
-            (Some(a), Some(b)) if a.dot(b) < 0.3 => {
-                pencil_rib(&mut mesh, at, a.rot90(), half, feather, color, true);
-                pencil_rib(&mut mesh, at, b.rot90(), half, feather, color, false);
-                dots.push((at, half));
-            }
-            (Some(a), Some(b)) => {
-                let middle = (a + b).normalized();
-                // Keep the full width through a bend.
-                let side = middle.rot90() / middle.dot(a).max(0.7);
-                pencil_rib(&mut mesh, at, side, half, feather, color, true);
-            }
-            (Some(a), None) => pencil_rib(&mut mesh, at, a.rot90(), half, feather, color, true),
-            (None, Some(b)) => pencil_rib(&mut mesh, at, b.rot90(), half, feather, color, false),
-            (None, None) => {}
-        }
-    }
-    painter.add(Shape::mesh(mesh));
-    for (at, half) in dots {
-        painter.circle_filled(at, half, color);
-    }
-}
-
-/// One cross-section of a pencil line: solid inside, fading out over the last
-/// pixel on both sides. `joined` connects it to the one before.
-fn pencil_rib(
-    mesh: &mut egui::Mesh,
-    at: Pos2,
-    side: Vec2,
-    half: f32,
-    feather: f32,
-    color: Color32,
-    joined: bool,
-) {
-    // A line thinner than a pixel is a fainter line instead.
-    let solid = color.gamma_multiply((half / feather).min(1.0));
-    let inner = (half - feather).max(0.0);
-    let outer = inner + feather * 2.0;
-    let first = mesh.vertices.len() as u32;
-    for (reach, color) in
-        [(-outer, Color32::TRANSPARENT), (-inner, solid), (inner, solid), (outer, Color32::TRANSPARENT)]
-    {
-        mesh.colored_vertex(at + side * reach, color);
-    }
-    if joined && first >= 4 {
-        for k in 0..3 {
-            let (a, b) = (first - 4 + k, first + k);
-            mesh.add_triangle(a, a + 1, b);
-            mesh.add_triangle(a + 1, b, b + 1);
-        }
+    if pts.len() >= 2 {
+        painter.add(Shape::line(smooth(pts), Stroke::new(width, color)));
     }
 }
 

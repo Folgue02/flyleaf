@@ -151,28 +151,23 @@ fn element(out: &mut String, book: &Book, el: &Element) {
         Kind::Stroke => {
             let points: Vec<egui::Pos2> =
                 el.points.iter().map(|p| egui::pos2(el.x + p[0] * el.w, el.y + p[1] * el.h)).collect();
-            let line = crate::canvas::pencil(&points, el.width.max(0.5));
-            if el.fill.is_some() {
-                let mut outline = String::new();
-                for (p, _) in &line {
-                    let _ = write!(outline, "{:.1},{:.1} ", p.x, p.y);
-                }
-                let _ = writeln!(out, r#"<polygon points="{outline}" fill="{fill}" fill-rule="nonzero" stroke="none"/>"#);
+            let mut line = String::new();
+            for p in crate::canvas::smooth(&points) {
+                let _ = write!(line, "{:.1},{:.1} ", p.x, p.y);
             }
-            let _ = writeln!(out, r#"<g fill="none" stroke="{ink}" stroke-linecap="round" stroke-linejoin="round">"#);
-            // Pieces of one width each: many short ones at the thin ends and
-            // a single long one in between.
-            let mut i = 0;
-            while i + 1 < line.len() {
-                let wide = line[i].1 + line[i + 1].1;
-                let mut d = format!("{:.1},{:.1}", line[i].0.x, line[i].0.y);
-                while i + 1 < line.len() && (line[i].1 + line[i + 1].1 - wide).abs() < 0.01 {
-                    i += 1;
-                    let _ = write!(d, " {:.1},{:.1}", line[i].0.x, line[i].0.y);
+            if el.width == 0.0 {
+                line.clear();
+                for p in &points {
+                    let _ = write!(line, "{:.1},{:.1} ", p.x, p.y);
                 }
-                let _ = writeln!(out, r#"<polyline points="{d}" stroke-width="{wide:.2}"/>"#);
             }
-            out.push_str("</g>\n");
+            if let Some(fill) = crate::canvas::shown_fill(el).map(hex) {
+                let _ = writeln!(out, r#"<polygon points="{line}" fill="{fill}" fill-rule="nonzero" stroke="none"/>"#);
+            }
+            if el.width == 0.0 {
+                return;
+            }
+            let _ = writeln!(out, r#"<polyline points="{line}" fill="none" stroke="{ink}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>"#);
         }
         Kind::Text => {
             let area = Rect::from_min_size(r.min, vec2(w.max(60.0), h));
