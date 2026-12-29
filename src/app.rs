@@ -510,9 +510,8 @@ impl App {
                 }
             }
             ConfirmAction::RestoreVersion(id) => {
-                let name = self.settings.name.clone();
                 if let Some(editor) = &mut self.editor {
-                    if let Err(e) = editor.book.restore_version(id, &name) {
+                    if let Err(e) = editor.book.restore_version(id) {
                         self.message(t("Could not restore that version"), e.to_string());
                     }
                 }
@@ -862,9 +861,9 @@ impl App {
                         Some(VersionCmd::Restore(id, label)) => {
                             next = Some(Dialog::Confirm {
                                 title: t("Restore version").to_owned(),
-                                message: tf("Bring the whole book back to \"{label}\"? The current \
-                                     state is saved as its own version first, and everyone in \
-                                     the session gets the restored book.", &[("label", &label)]),
+                                message: tf("Bring the whole book back to \"{label}\"? Changes made \
+                                     since then are lost unless you saved them as a version. \
+                                     Everyone in the session gets the restored book.", &[("label", &label)]),
                                 action: ConfirmAction::RestoreVersion(id),
                             });
                         }

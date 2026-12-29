@@ -1102,16 +1102,16 @@ impl Book {
     }
 
     /// Bring the book back to a version. This is itself a normal edit (it
-    /// appends the inverse changes), so it syncs to collaborators and the
-    /// state before restoring is kept as its own version.
-    pub fn restore_version(&mut self, id: &str, author: &str) -> Result<()> {
+    /// appends the inverse changes), so it syncs to collaborators. The
+    /// list of versions stays as it is.
+    pub fn restore_version(&mut self, id: &str) -> Result<()> {
         let target = self
             .versions()
             .into_iter()
             .find(|v| v.id == id)
             .ok_or_else(|| anyhow!(t("version not found")))?;
         let frontiers = Frontiers::decode(&target.frontiers).map_err(|e| anyhow!("{e}"))?;
-        self.create_version(&tf("Before restoring \"{name}\"", &[("name", &target.name)]), author);
+        self.commit();
         let keep = self.versions();
         self.doc.revert_to(&frontiers).map_err(|e| anyhow!("{e}"))?;
         // Reverting also rolled back the version list; put it back.
