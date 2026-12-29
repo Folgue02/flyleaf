@@ -7,6 +7,10 @@
 #ifndef AppVersion
   #define AppVersion "0.1.0"
 #endif
+; Where the program was built, seen from the top folder.
+#ifndef Target
+  #define Target "target\release"
+#endif
 #define AppName "Flyleaf"
 #define AppExe "flyleaf.exe"
 #define Root "..\.."
@@ -46,7 +50,7 @@ Name: "italian"; MessagesFile: "compiler:Languages\Italian.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "{#Root}\target\release\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Root}\{#Target}\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Root}\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "{#Root}\assets\fonts\patrick-hand\OFL.txt"; DestDir: "{app}\licenses"; DestName: "PatrickHand-OFL.txt"; Flags: ignoreversion
 

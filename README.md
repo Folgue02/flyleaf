@@ -30,15 +30,16 @@ The scripts that make the installers are in `packaging/`.
 The project follows gitflow: `main` holds released versions, `develop` the work
 for the next one, and features go in `feature/*`.
 
-To release version 1.2.0:
+To release version 1.2.0, on Linux, with everything for it on `develop`:
 
-1. `git flow release start 1.2.0`
-2. Set `version = "1.2.0"` in `Cargo.toml`, run `cargo check` to update
-   `Cargo.lock`, and commit both.
-3. `git flow release publish 1.2.0`. GitHub builds the installers as a trial.
-4. `git flow release finish 1.2.0`
-5. `git push origin main develop v1.2.0`. The tag makes GitHub build the
-   installers again and publish them as a release.
+```sh
+packaging/release.sh 1.2.0
+```
+
+It sets the version, builds the Linux and Windows files on this computer, asks
+before publishing, and then uploads them with `gh`. GitHub builds only the macOS
+version and adds it to the release about 15 minutes later. The first lines of
+the script list what it needs. `packaging/release.sh --build-only` just builds.
 
 ## License
 
