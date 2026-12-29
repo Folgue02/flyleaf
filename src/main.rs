@@ -7,7 +7,8 @@
 //! - `flood`    the flood fill behind the paint bucket
 //! - `render`   pictures of pages, drawn without a window
 //! - `mcp`      `flyleaf mcp`: lets AI assistants read books
-//! - `assistants` one-click connection to assistant apps
+//! - `assistants` connecting Claude's apps, and disconnecting them
+//! - `connections` the buttons for that
 //! - `export`   Markdown export of pages, sections and books
 //! - `app`      screen routing (library / editor) and dialogs
 //! - `i18n`     the languages of the interface
@@ -25,6 +26,7 @@ mod app;
 mod assistants;
 mod book;
 mod canvas;
+mod connections;
 mod editor;
 mod export;
 mod flood;
