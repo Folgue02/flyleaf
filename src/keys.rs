@@ -11,6 +11,7 @@ use egui_phosphor::regular as icons;
 use serde::{Deserialize, Serialize};
 
 use crate::canvas::Tool;
+use crate::i18n::t;
 
 /// Something a key can do.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -49,10 +50,10 @@ impl Action {
 
     pub fn name(self) -> &'static str {
         match self {
-            Action::Tool(Tool::Pan) => "Pan",
-            Action::Tool(Tool::Select) => "Select",
+            Action::Tool(Tool::Pan) => t("Pan"),
+            Action::Tool(Tool::Select) => t("Select"),
             Action::Tool(tool) => tool.name(),
-            Action::Delete => "Delete selection",
+            Action::Delete => t("Delete selection"),
         }
     }
 
@@ -79,11 +80,11 @@ impl Group {
 
     pub fn name(self) -> &'static str {
         match self {
-            Group::Moving => "Moving and selecting",
-            Group::Drawing => "Drawing",
-            Group::Shapes => "Shapes and lines",
-            Group::Writing => "Writing",
-            Group::Widgets => "Interface widgets",
+            Group::Moving => t("Moving and selecting"),
+            Group::Drawing => t("Drawing"),
+            Group::Shapes => t("Shapes and lines"),
+            Group::Writing => t("Writing"),
+            Group::Widgets => t("Interface widgets"),
         }
     }
 }
@@ -211,10 +212,10 @@ impl Layout {
 
     pub fn name(self) -> &'static str {
         match self {
-            Layout::English => "English (QWERTY)",
-            Layout::German => "German (QWERTZ)",
-            Layout::French => "French (AZERTY)",
-            Layout::Spanish => "Spanish (QWERTY)",
+            Layout::English => t("English (QWERTY)"),
+            Layout::German => t("German (QWERTZ)"),
+            Layout::French => t("French (AZERTY)"),
+            Layout::Spanish => t("Spanish (QWERTY)"),
             Layout::Dvorak => "Dvorak",
             Layout::Colemak => "Colemak",
         }

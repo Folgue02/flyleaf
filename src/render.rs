@@ -11,6 +11,7 @@ use egui::{Color32, Rect, pos2, vec2};
 use resvg::{tiny_skia, usvg};
 
 use crate::book::{Book, Element, Kind};
+use crate::i18n::t;
 
 /// Longest side of a rendered page, in pixels. Large enough to read labels,
 /// small enough for an assistant to take in whole.
@@ -330,7 +331,7 @@ pub fn png(book: &Book, page: &str) -> Result<Vec<u8>> {
     let resolver = usvg::FontdbResolver::new(move || db);
     let resolvers = usvg::Resolvers { font: &resolver, ..usvg::Resolvers::default() };
     let tree = usvg::Tree::from_str(&svg, &options, &resolvers).map_err(|e| anyhow!("{e}"))?;
-    let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(|| anyhow!("the page is too large to draw"))?;
+    let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(|| anyhow!(t("the page is too large to draw")))?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
     pixmap.encode_png().map_err(|e| anyhow!("{e}"))
 }

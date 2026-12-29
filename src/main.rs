@@ -9,6 +9,7 @@
 //! - `assistants` one-click connection to assistant apps
 //! - `export`   Markdown export of pages, sections and books
 //! - `app`      screen routing (library / editor) and dialogs
+//! - `i18n`     the languages of the interface
 //! - `library`  folders for the books on this computer
 //! - `keys`     tool shortcuts and keyboard layouts
 //! - `net`      peer-to-peer sessions over iroh
@@ -25,6 +26,7 @@ mod book;
 mod canvas;
 mod editor;
 mod export;
+mod i18n;
 mod keys;
 mod library;
 mod mcp;
@@ -51,7 +53,7 @@ fn main() -> eframe::Result {
             .with_title("Flyleaf")
             .with_app_id("flyleaf")
             .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([780.0, 480.0])
+            .with_min_inner_size([900.0, 480.0])
             .with_icon(icon),
         ..Default::default()
     };

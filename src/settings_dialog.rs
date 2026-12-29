@@ -5,6 +5,7 @@ use egui::{Color32, Context, RichText, ScrollArea, Slider, TextEdit, Ui, vec2};
 use egui_phosphor::regular as icons;
 
 use crate::assistants::{self, Status};
+use crate::i18n::{Language, t, tf};
 use crate::keys::{self, Action, Group, Keymap, Layout};
 use crate::settings::{Look, Settings, ThemeChoice, books_dir};
 use crate::theme::{self, Avatars};
@@ -88,7 +89,7 @@ fn hint(ui: &mut Ui, text: &str) {
 fn keybind_row(ui: &mut Ui, width: f32, action: Action, key: Option<&str>, waiting: bool) -> egui::Response {
     let p = theme::pal(ui);
     let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), egui::Sense::click_and_drag());
-    let spoken = format!("{}, {}", action.name(), key.unwrap_or("no key"));
+    let spoken = format!("{}, {}", action.name(), key.unwrap_or(t("no key")));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
     let hot = response.hovered() || response.has_focus();
     let (fill, line) = if waiting {
@@ -159,7 +160,7 @@ impl SettingsDialog {
         self.ai = assistants::status();
         self.ai_wanted = matches!(self.ai, Status::Connected | Status::Stale);
         self.ai_refresh = false;
-        self.applied = Some(assistant.unwrap_or_else(|| "Changes applied.".to_owned()));
+        self.applied = Some(assistant.unwrap_or_else(|| t("Changes applied.").to_owned()));
     }
 
     fn ai_changed(&self) -> bool {
@@ -176,10 +177,10 @@ impl SettingsDialog {
         let result = if self.ai_wanted { assistants::connect() } else { assistants::disconnect() };
         Some(match result {
             Ok(()) if self.ai_wanted => {
-                "Claude is connected. Restart Claude, then ask it about your Flyleaf books.".to_owned()
+                t("Claude is connected. Restart Claude, then ask it about your Flyleaf books.").to_owned()
             }
-            Ok(()) => "Claude is disconnected. Restart Claude to finish.".to_owned(),
-            Err(e) => format!("Your other settings were saved, but Claude's connection could not be changed: {e}"),
+            Ok(()) => t("Claude is disconnected. Restart Claude to finish.").to_owned(),
+            Err(e) => tf("Your other settings were saved, but Claude's connection could not be changed: {e}", &[("e", &e)]),
         })
     }
 
@@ -196,7 +197,7 @@ impl SettingsDialog {
         let width = (screen.width() - 60.0).clamp(300.0, 720.0);
         let height = (screen.height() - 150.0).clamp(120.0, 380.0);
 
-        let (clicked, x) = theme::dialog(ctx, "dlg-settings", "Settings", width, |ui| {
+        let (clicked, x) = theme::dialog(ctx, "dlg-settings", t("Settings"), width, |ui| {
             // The body is a fixed block with its columns placed inside it, so
             // nothing in them can change the size of the window.
             let (body, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
@@ -207,7 +208,7 @@ impl SettingsDialog {
             let mut left = ui.new_child(egui::UiBuilder::new().id_salt("settings-list").max_rect(list));
             left.spacing_mut().item_spacing.y = 2.0;
             for (section, icon, name) in Section::ALL {
-                let label = format!("{icon}  {name}");
+                let label = format!("{icon}  {}", t(name));
                 if theme::list_row(&mut left, &label, self.section == section, 0.0, false).clicked() {
                     self.section = section;
                     self.capturing = None;
@@ -235,7 +236,7 @@ impl SettingsDialog {
                 });
             if changed {
                 self.applied = None;
-                hint(ui, "You have unsaved changes.");
+                hint(ui, t("You have unsaved changes."));
             } else {
                 hint(ui, self.applied.as_deref().unwrap_or(" "));
             }
@@ -244,8 +245,8 @@ impl SettingsDialog {
 
         if was_asking {
             let (answer, dismissed) =
-                theme::dialog(ctx, "dlg-settings-unsaved", "Unsaved changes", 380.0, |ui| {
-                    ui.label("Save the changes you made to your settings?");
+                theme::dialog(ctx, "dlg-settings-unsaved", t("Unsaved changes"), 380.0, |ui| {
+                    ui.label(t("Save the changes you made to your settings?"));
                     theme::dialog_buttons(ui, &["Save", "Don't save", "Keep editing"])
                 });
             return match answer {
@@ -282,17 +283,17 @@ impl SettingsDialog {
 
     fn profile(&mut self, ui: &mut Ui, avatars: &mut Avatars) {
         let draft = &mut self.draft;
-        heading(ui, "Name");
+        heading(ui, t("Name"));
         ui.add(TextEdit::singleline(&mut draft.name).desired_width(240.0));
-        hint(ui, "Shown to the people you share books with.");
+        hint(ui, t("Shown to the people you share books with."));
         ui.add_space(8.0);
 
-        heading(ui, "Colour");
+        heading(ui, t("Colour"));
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             for c in USER_COLORS {
                 let color = Color32::from_rgb(c[0], c[1], c[2]);
-                let tip = "Shown on your cursor and chat messages";
+                let tip = t("Shown on your cursor and chat messages");
                 if theme::swatch(ui, Some(color), draft.color == c, tip).clicked() {
                     draft.color = c;
                 }
@@ -300,13 +301,13 @@ impl SettingsDialog {
         });
         ui.add_space(8.0);
 
-        heading(ui, "Picture");
+        heading(ui, t("Picture"));
         let picture = avatars.get(ui.ctx(), &draft.avatar);
         ui.horizontal(|ui| {
-            theme::avatar(ui, 48.0, &draft.name, draft.color32(), picture.as_ref(), "Your picture");
-            if theme::button(ui, "Choose…").clicked() {
+            theme::avatar(ui, 48.0, &draft.name, draft.color32(), picture.as_ref(), t("Your picture"));
+            if theme::button(ui, t("Choose…")).clicked() {
                 let picked = rfd::FileDialog::new()
-                    .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+                    .add_filter(t("Pictures"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
                     .pick_file();
                 if let Some(path) = picked {
                     let made = std::fs::read(&path)
@@ -315,11 +316,11 @@ impl SettingsDialog {
                     self.picture_error = None;
                     match made {
                         Ok(png) => draft.avatar = png,
-                        Err(e) => self.picture_error = Some(format!("That picture could not be used: {e}")),
+                        Err(e) => self.picture_error = Some(tf("That picture could not be used: {e}", &[("e", &e)])),
                     }
                 }
             }
-            if !draft.avatar.is_empty() && theme::button(ui, "Remove").clicked() {
+            if !draft.avatar.is_empty() && theme::button(ui, t("Remove")).clicked() {
                 draft.avatar.clear();
             }
         });
@@ -329,7 +330,19 @@ impl SettingsDialog {
     }
 
     fn appearance(&mut self, ui: &mut Ui) {
-        heading(ui, "Style");
+        heading(ui, &format!("{} {}", icons::GLOBE, t("Language")));
+        let automatic = tf("Automatic · {name}", &[("name", &Language::of_computer().name())]);
+        let shown = self.draft.language.map_or(automatic.clone(), |l| l.name().to_owned());
+        egui::ComboBox::from_id_salt("language").width(210.0).selected_text(shown).show_ui(ui, |ui| {
+            ui.selectable_value(&mut self.draft.language, None, automatic);
+            for language in Language::ALL {
+                ui.selectable_value(&mut self.draft.language, Some(language), language.name());
+            }
+        });
+        hint(ui, t("Automatic uses the language of this computer."));
+        ui.add_space(8.0);
+
+        heading(ui, t("Style"));
         ui.horizontal_wrapped(|ui| {
             for look in Look::ALL {
                 if theme::look_card(ui, look, self.draft.look == look).clicked() {
@@ -339,42 +352,42 @@ impl SettingsDialog {
         });
         ui.add_space(8.0);
 
-        heading(ui, "Light or dark");
+        heading(ui, t("Light or dark"));
         ui.horizontal(|ui| {
-            theme::radio(ui, &mut self.draft.theme, ThemeChoice::System, "Same as system");
-            theme::radio(ui, &mut self.draft.theme, ThemeChoice::Light, "Light");
-            theme::radio(ui, &mut self.draft.theme, ThemeChoice::Dark, "Dark");
+            theme::radio(ui, &mut self.draft.theme, ThemeChoice::System, t("Same as system"));
+            theme::radio(ui, &mut self.draft.theme, ThemeChoice::Light, t("Light"));
+            theme::radio(ui, &mut self.draft.theme, ThemeChoice::Dark, t("Dark"));
         });
         ui.add_space(8.0);
 
-        heading(ui, "Size of the app");
+        heading(ui, t("Size of the app"));
         let mut percent = (self.draft.scale * 100.0).round();
         ui.add(Slider::new(&mut percent, 75.0..=175.0).step_by(5.0).suffix("%"));
         self.draft.scale = percent / 100.0;
-        hint(ui, "Makes text, buttons and panels larger or smaller. Ctrl + and Ctrl - change it too, at any time.");
+        hint(ui, t("Makes text, buttons and panels larger or smaller. Ctrl + and Ctrl - change it too, at any time."));
         ui.add_space(8.0);
 
-        heading(ui, "Panels");
-        theme::checkbox(ui, &mut self.draft.show_minimap, "Show the minimap");
-        theme::checkbox(ui, &mut self.draft.show_widgets, "Show the widget palette");
+        heading(ui, t("Panels"));
+        theme::checkbox(ui, &mut self.draft.show_minimap, t("Show the minimap"));
+        theme::checkbox(ui, &mut self.draft.show_widgets, t("Show the widget palette"));
     }
 
     fn page(&mut self, ui: &mut Ui) {
-        heading(ui, "Background");
-        theme::checkbox(ui, &mut self.draft.show_grid, "Show a grid");
+        heading(ui, t("Background"));
+        theme::checkbox(ui, &mut self.draft.show_grid, t("Show a grid"));
         ui.add_space(8.0);
 
-        heading(ui, "Writing");
-        theme::checkbox(ui, &mut self.draft.double_click_text, "Double-click an empty spot to start typing");
+        heading(ui, t("Writing"));
+        theme::checkbox(ui, &mut self.draft.double_click_text, t("Double-click an empty spot to start typing"));
         ui.horizontal(|ui| {
-            ui.label("Size of new text");
+            ui.label(t("Size of new text"));
             ui.add(Slider::new(&mut self.draft.text_size, 10.0..=48.0).step_by(1.0));
         });
         ui.add_space(8.0);
 
-        heading(ui, "Mouse wheel");
-        theme::radio(ui, &mut self.draft.wheel_zooms, false, "Moves the page (hold Ctrl to zoom)");
-        theme::radio(ui, &mut self.draft.wheel_zooms, true, "Zooms in and out");
+        heading(ui, t("Mouse wheel"));
+        theme::radio(ui, &mut self.draft.wheel_zooms, false, t("Moves the page (hold Ctrl to zoom)"));
+        theme::radio(ui, &mut self.draft.wheel_zooms, true, t("Zooms in and out"));
     }
 
     /// While an action waits for its key, take the next key press for it.
@@ -398,8 +411,8 @@ impl SettingsDialog {
         let blue = p.accent;
 
         ui.horizontal(|ui| {
-            ui.label("Keyboard");
-            let automatic = format!("Automatic · {}", self.draft.seen_layout.name());
+            ui.label(t("Keyboard"));
+            let automatic = tf("Automatic · {name}", &[("name", &self.draft.seen_layout.name())]);
             let shown = match self.draft.layout {
                 None => automatic.clone(),
                 Some(layout) => layout.name().to_owned(),
@@ -414,14 +427,14 @@ impl SettingsDialog {
         match self.capturing {
             Some(action) => {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("Press a key for \"{}\", or Esc to cancel.", action.name())).color(blue));
-                    if self.draft.keymap.key_of(action).is_some() && ui.small_button("Remove shortcut").clicked() {
+                    ui.label(RichText::new(tf("Press a key for \"{name}\", or Esc to cancel.", &[("name", &action.name())])).color(blue));
+                    if self.draft.keymap.key_of(action).is_some() && ui.small_button(t("Remove shortcut")).clicked() {
                         self.draft.keymap.unbind(action);
                         self.capturing = None;
                     }
                 });
             }
-            None => hint(ui, "Drag a tool onto a key, or click it and press the key you want."),
+            None => hint(ui, t("Drag a tool onto a key, or click it and press the key you want.")),
         }
 
         // The keyboard, each row set in a little further like the real thing.
@@ -506,14 +519,14 @@ impl SettingsDialog {
             }
         }
         ui.add_space(8.0);
-        if theme::button(ui, "Restore default keybinds").clicked() {
+        if theme::button(ui, t("Restore default keybinds")).clicked() {
             self.draft.keymap = Keymap::default();
             self.capturing = None;
         }
         hint(
             ui,
-            "Dropping a tool on a key that is in use swaps the two. Delete, Backspace, Esc, \
-             Space and the Ctrl shortcuts always stay the same.",
+            t("Dropping a tool on a key that is in use swaps the two. Delete, Backspace, Esc, \
+             Space and the Ctrl shortcuts always stay the same."),
         );
 
         if let Some(action) = self.dragging {
@@ -536,20 +549,20 @@ impl SettingsDialog {
     }
 
     fn sharing(&mut self, ui: &mut Ui) {
-        heading(ui, "While working together");
-        theme::checkbox(ui, &mut self.draft.show_cursors, "Show other people's cursors");
-        theme::checkbox(ui, &mut self.draft.show_drafts, "Show what others are drawing before they finish");
+        heading(ui, t("While working together"));
+        theme::checkbox(ui, &mut self.draft.show_cursors, t("Show other people's cursors"));
+        theme::checkbox(ui, &mut self.draft.show_drafts, t("Show what others are drawing before they finish"));
         ui.add_space(8.0);
 
-        heading(ui, "Chat sound");
-        theme::checkbox(ui, &mut self.draft.message_sound, "Play a sound when a message arrives in the background");
+        heading(ui, t("Chat sound"));
+        theme::checkbox(ui, &mut self.draft.message_sound, t("Play a sound when a message arrives in the background"));
         ui.add_enabled_ui(self.draft.message_sound, |ui| {
             ui.horizontal(|ui| {
-                ui.label("Volume");
+                ui.label(t("Volume"));
                 let mut percent = (self.draft.sound_volume * 100.0).round();
                 ui.add(Slider::new(&mut percent, 10.0..=200.0).step_by(10.0).suffix("%"));
                 self.draft.sound_volume = percent / 100.0;
-                if theme::button(ui, "Listen").clicked() {
+                if theme::button(ui, t("Listen")).clicked() {
                     crate::sound::bubble(self.draft.sound_volume);
                 }
             });
@@ -560,53 +573,54 @@ impl SettingsDialog {
         heading(ui, "Claude");
         let found = self.ai != Status::NotInstalled;
         ui.add_enabled_ui(found, |ui| {
-            theme::checkbox(ui, &mut self.ai_wanted, "Let Claude see my books");
+            theme::checkbox(ui, &mut self.ai_wanted, t("Let Claude see my books"));
         });
         match self.ai {
-            Status::NotInstalled => hint(ui, "Claude Desktop was not found on this computer."),
+            Status::NotInstalled => hint(ui, t("Claude Desktop was not found on this computer.")),
             Status::Stale if self.ai_wanted => {
-                hint(ui, "Flyleaf has moved since you connected Claude, so it needs connecting again.");
-                theme::checkbox(ui, &mut self.ai_refresh, "Connect again");
+                hint(ui, t("Flyleaf has moved since you connected Claude, so it needs connecting again."));
+                theme::checkbox(ui, &mut self.ai_refresh, t("Connect again"));
             }
             _ => {}
         }
         hint(
             ui,
-            "Claude can look at the pages of all your books and leave comments. It cannot change \
+            t("Claude can look at the pages of all your books and leave comments. It cannot change \
              your pages. Pages it looks at are sent to Claude. Untick this to remove the \
-             connection completely.",
+             connection completely."),
         );
         ui.add_space(8.0);
         heading(ui, "Claude Code");
-        if theme::button(ui, "Copy setup command").clicked() {
+        if theme::button(ui, t("Copy setup command")).clicked() {
             ui.ctx().copy_text(assistants::claude_code_command());
             self.copied = true;
         }
-        hint(ui, if self.copied { "Copied. Paste it into a terminal and press Enter." } else { "For people who use Claude in a terminal." });
+        hint(ui, if self.copied { t("Copied. Paste it into a terminal and press Enter.") } else { t("For people who use Claude in a terminal.") });
     }
 
     fn files(&mut self, ui: &mut Ui) {
-        heading(ui, "Your books");
+        heading(ui, t("Your books"));
         let dir = books_dir();
         hint(ui, &dir.display().to_string());
-        if theme::button(ui, "Open folder").clicked() {
+        if theme::button(ui, t("Open folder")).clicked() {
             open_folder(&dir);
         }
-        hint(ui, "Books are saved on this computer automatically. Copy this folder to back them up.");
+        hint(ui, t("Books are saved on this computer automatically. Copy this folder to back them up."));
         ui.add_space(8.0);
 
-        heading(ui, "Start over");
-        if theme::button(ui, "Restore default settings").clicked() {
+        heading(ui, t("Start over"));
+        if theme::button(ui, t("Restore default settings")).clicked() {
             // Who you are and which books you have are not preferences.
             self.draft = Settings {
                 name: self.draft.name.clone(),
                 color: self.draft.color,
                 avatar: self.draft.avatar.clone(),
                 seen_layout: self.draft.seen_layout,
+                language: self.draft.language,
                 ..Settings::default()
             };
         }
-        hint(ui, "Your name, colour, picture and books are kept. Takes effect when you save.");
+        hint(ui, t("Your name, colour, picture, language and books are kept. Takes effect when you save."));
     }
 
     fn about(&mut self, ui: &mut Ui) {
@@ -630,47 +644,47 @@ impl SettingsDialog {
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 ui.label(RichText::new("Flyleaf").size(22.0).strong());
-                ui.label(concat!("Version ", env!("CARGO_PKG_VERSION")));
+                ui.label(tf("Version {n}", &[("n", &env!("CARGO_PKG_VERSION"))]));
                 hint(ui, &format!("{} · {}", std::env::consts::OS, std::env::consts::ARCH));
             });
         });
         ui.add_space(8.0);
 
-        ui.label("Books of pages you can write, draw and sketch on, alone or together.");
+        ui.label(t("Books of pages you can write, draw and sketch on, alone or together."));
         hint(
             ui,
-            "Sharing goes straight from one computer to the other, encrypted, with no server of ours in between.",
+            t("Sharing goes straight from one computer to the other, encrypted, with no server of ours in between."),
         );
         ui.add_space(8.0);
 
-        heading(ui, "Built with");
+        heading(ui, t("Built with"));
         for (name, what, url) in [
-            ("egui", "the interface", "https://github.com/emilk/egui"),
-            ("Loro", "editing together and version history", "https://loro.dev"),
-            ("iroh", "direct connections between computers", "https://iroh.computer"),
-            ("Phosphor", "the icons", "https://phosphoricons.com"),
-            ("Patrick Hand", "text on pages", "https://fonts.google.com/specimen/Patrick+Hand"),
+            ("egui", t("for the interface"), "https://github.com/emilk/egui"),
+            ("Loro", t("for editing together and version history"), "https://loro.dev"),
+            ("iroh", t("for direct connections between computers"), "https://iroh.computer"),
+            ("Phosphor", t("for the icons"), "https://phosphoricons.com"),
+            ("Patrick Hand", t("for text on pages"), "https://fonts.google.com/specimen/Patrick+Hand"),
         ] {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 ui.hyperlink_to(name, url);
-                ui.label(RichText::new(format!("for {what}")).weak());
+                ui.label(RichText::new(what).weak());
             });
         }
-        ui.collapsing("Patrick Hand license", |ui| {
+        ui.collapsing(t("Patrick Hand license"), |ui| {
             ui.label(RichText::new(theme::PATRICK_HAND_LICENSE).size(10.5));
         });
         ui.add_space(8.0);
 
-        heading(ui, "Licence");
+        heading(ui, t("Licence"));
         ui.label("Copyright © 2026 Folgue. Flyleaf License 1.0.");
-        hint(ui, "You may read the code and share unmodified copies. Modified versions may not be distributed.");
-        ui.collapsing("Read the full licence", |ui| {
+        hint(ui, t("You may read the code and share unmodified copies. Modified versions may not be distributed."));
+        ui.collapsing(t("Read the full licence"), |ui| {
             ui.label(RichText::new(include_str!("../LICENSE")).size(11.0));
         });
         ui.add_space(8.0);
 
-        if theme::button(ui, "Copy version details").clicked() {
+        if theme::button(ui, t("Copy version details")).clicked() {
             ui.ctx().copy_text(format!(
                 "Flyleaf {} ({} {})",
                 env!("CARGO_PKG_VERSION"),

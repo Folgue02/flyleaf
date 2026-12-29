@@ -12,6 +12,7 @@ use egui::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::i18n::t;
 use crate::settings::{Look, ThemeChoice};
 
 /// A two-band "glass" gradient with an outer border and an inner highlight.
@@ -794,7 +795,7 @@ impl Avatars {
 /// the user cancels.
 pub fn pick_square_picture() -> Option<anyhow::Result<Vec<u8>>> {
     let path = rfd::FileDialog::new()
-        .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+        .add_filter(t("Pictures"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
         .pick_file()?;
     Some(std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| make_avatar(&bytes)))
 }
@@ -926,8 +927,9 @@ pub fn dialog<R>(
 }
 
 /// Right-aligned OK / Cancel style row. Returns the index of the clicked
-/// label. The first label is the main action: the native looks colour it, and
-/// GTK and macOS put it at the far right.
+/// label. Labels are given in English and shown translated. The first one is
+/// the main action: the native looks colour it, and GTK and macOS put it at the
+/// far right.
 pub fn dialog_buttons(ui: &mut Ui, labels: &[&str]) -> Option<usize> {
     let p = pal(ui);
     let mut clicked = None;
@@ -950,7 +952,7 @@ pub fn dialog_buttons(ui: &mut Ui, labels: &[&str]) -> Option<usize> {
             } else {
                 Some(p.primary)
             };
-            if push_button(ui, label, false, vec2(76.0, p.row_height), fill).clicked() {
+            if push_button(ui, t(label), false, vec2(76.0, p.row_height), fill).clicked() {
                 clicked = Some(i);
             }
         }

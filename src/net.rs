@@ -26,6 +26,7 @@ use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 
 use crate::book::ElementWire;
+use crate::i18n::t;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -153,7 +154,7 @@ fn err(e: impl std::fmt::Display) -> anyhow::Error {
 pub fn parse_invite(code: &str) -> Result<EndpointTicket> {
     let s = code.trim();
     let s = s.strip_prefix("flyleaf://join/").or_else(|| s.strip_prefix("flyleaf:")).unwrap_or(s);
-    s.parse::<EndpointTicket>().map_err(|_| anyhow!("That invite code is not valid."))
+    s.parse::<EndpointTicket>().map_err(|_| anyhow!(t("That invite code is not valid.")))
 }
 
 fn password_proof(password: &str, nonce: &[u8; 32]) -> blake3::Hash {
@@ -193,7 +194,7 @@ impl Session {
             is_host,
             my_id: rand::random(),
             invite: None,
-            status: "Starting…".to_owned(),
+            status: t("Starting…").to_owned(),
             failed: spawned.err().map(|e| e.to_string()),
             peers: BTreeMap::new(),
         }
@@ -233,12 +234,12 @@ impl Session {
             match &event {
                 NetEvent::Ready { invite } => {
                     self.invite = Some(invite.clone());
-                    self.status = "Sharing".to_owned();
+                    self.status = t("Sharing").to_owned();
                 }
                 NetEvent::Status(s) => self.status = s.clone(),
                 NetEvent::Welcome { peer_id } => {
                     self.my_id = *peer_id;
-                    self.status = "Connected".to_owned();
+                    self.status = t("Connected").to_owned();
                 }
                 NetEvent::PeerJoined { peer, name, color } => {
                     self.peers.insert(*peer, Peer::new(name, *color));
@@ -275,7 +276,7 @@ impl Session {
                 }
                 NetEvent::Failed(e) => {
                     self.failed = Some(e.clone());
-                    self.status = "Disconnected".to_owned();
+                    self.status = t("Disconnected").to_owned();
                 }
                 NetEvent::Msg(_) => {}
             }
@@ -340,7 +341,7 @@ fn relay(peers: &Peers, except: Option<u64>, msg: &Msg) {
 }
 
 async fn host_main(emit: Emit, mut cmd: UnboundedReceiver<Cmd>, password: String) -> Result<()> {
-    emit.send(NetEvent::Status("Opening connection…".to_owned()));
+    emit.send(NetEvent::Status(t("Opening connection…").to_owned()));
     let endpoint =
         Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]).bind().await.map_err(err)?;
     // Wait until we know how others can reach us, but do not hang forever
@@ -449,12 +450,12 @@ async fn guest_main(
     color: [u8; 3],
 ) -> Result<()> {
     let ticket = parse_invite(&code)?;
-    emit.send(NetEvent::Status("Connecting…".to_owned()));
+    emit.send(NetEvent::Status(t("Connecting…").to_owned()));
     let endpoint = Endpoint::bind(presets::N0).await.map_err(err)?;
     let addr = ticket.endpoint_addr().clone();
     let conn = tokio::time::timeout(Duration::from_secs(40), endpoint.connect(addr, ALPN))
         .await
-        .map_err(|_| anyhow!("Could not reach the host. Are they still sharing?"))?
+        .map_err(|_| anyhow!(t("Could not reach the host. Are they still sharing?")))?
         .map_err(err)?;
     let (mut send, mut recv) = conn.open_bi().await.map_err(err)?;
 
@@ -463,7 +464,7 @@ async fn guest_main(
         bail!("unexpected reply from host");
     };
     if needs_password && password.is_empty() {
-        bail!("This session needs a password.");
+        bail!(t("This session needs a password."));
     }
     let proof = *password_proof(&password, &nonce).as_bytes();
     write_frame(&mut send, &Wire::Auth { proof }).await?;
@@ -504,7 +505,7 @@ async fn guest_main(
     conn.close(0u32.into(), b"bye");
     endpoint.close().await;
     if lost {
-        bail!("The connection to the host was lost.");
+        bail!(t("The connection to the host was lost."));
     }
     Ok(())
 }

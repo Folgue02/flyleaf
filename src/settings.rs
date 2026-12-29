@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{Language, t};
 use crate::keys::{Action, Keymap, Layout};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
@@ -29,7 +30,7 @@ impl Look {
 
     pub fn name(self) -> &'static str {
         match self {
-            Look::Classic => "Classic",
+            Look::Classic => t("Classic"),
             Look::Windows => "Windows",
             Look::Gtk => "GTK (Linux)",
             Look::Mac => "macOS",
@@ -46,6 +47,8 @@ pub struct Settings {
     pub color: [u8; 3],
     pub theme: ThemeChoice,
     pub look: Look,
+    /// Language chosen by the user; `None` goes by the computer's.
+    pub language: Option<Language>,
     pub show_grid: bool,
     pub chat_open: bool,
     pub show_minimap: bool,
@@ -94,6 +97,7 @@ impl Default for Settings {
             color: COLORS[pick],
             theme: ThemeChoice::System,
             look: Look::Classic,
+            language: None,
             show_grid: false,
             chat_open: true,
             show_minimap: true,
@@ -162,6 +166,7 @@ impl Settings {
 
     /// Make the interface look the way these settings say.
     pub fn apply(&self, ctx: &egui::Context) {
+        crate::i18n::set(self.language.unwrap_or_else(Language::of_computer));
         crate::theme::apply(ctx, self.theme, self.look);
         // The app handles Ctrl +/- itself, so that the size is remembered.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);

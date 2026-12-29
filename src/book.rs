@@ -28,6 +28,7 @@ use loro::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{t, tf};
 use crate::settings::books_dir;
 
 pub fn now_ms() -> i64 {
@@ -521,7 +522,7 @@ impl Book {
         doc.set_record_timestamp(true);
         let id = str_of(&doc.get_map("meta").get_deep_value(), "id");
         if id.is_empty() {
-            return Err(anyhow!("not a Flyleaf book"));
+            return Err(anyhow!(t("not a Flyleaf book")));
         }
         let outbox: Arc<Mutex<Vec<Vec<u8>>>> = Arc::default();
         let sink = outbox.clone();
@@ -545,8 +546,8 @@ impl Book {
         meta.insert("created", now_ms())?;
         doc.commit();
         let mut book = Book::wrap(doc)?;
-        let chapter = book.add_chapter("Section 1", "");
-        book.add_page(&chapter, "Page 1");
+        let chapter = book.add_chapter(t("Section 1"), "");
+        book.add_page(&chapter, t("Page 1"));
         book.commit();
         // Creation is not something to undo or to broadcast.
         book.undo = UndoManager::new(&book.doc);
@@ -1108,9 +1109,9 @@ impl Book {
             .versions()
             .into_iter()
             .find(|v| v.id == id)
-            .ok_or_else(|| anyhow!("version not found"))?;
+            .ok_or_else(|| anyhow!(t("version not found")))?;
         let frontiers = Frontiers::decode(&target.frontiers).map_err(|e| anyhow!("{e}"))?;
-        self.create_version(&format!("Before restoring \"{}\"", target.name), author);
+        self.create_version(&tf("Before restoring \"{name}\"", &[("name", &target.name)]), author);
         let keep = self.versions();
         self.doc.revert_to(&frontiers).map_err(|e| anyhow!("{e}"))?;
         // Reverting also rolled back the version list; put it back.
@@ -1127,7 +1128,7 @@ impl Book {
             .versions()
             .into_iter()
             .find(|v| v.id == id)
-            .ok_or_else(|| anyhow!("version not found"))?;
+            .ok_or_else(|| anyhow!(t("version not found")))?;
         let frontiers = Frontiers::decode(&target.frontiers).map_err(|e| anyhow!("{e}"))?;
         let doc = self.doc.fork_at(&frontiers).map_err(|e| anyhow!("{e}"))?;
         let meta = doc.get_map("meta");
@@ -1180,10 +1181,11 @@ pub fn delete_book(id: &str) {
 pub fn ago(ts_ms: i64) -> String {
     let secs = ((now_ms() - ts_ms) / 1000).max(0);
     match secs {
-        0..=59 => "just now".to_owned(),
-        60..=3599 => format!("{} min ago", secs / 60),
-        3600..=86_399 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
+        0..=59 => t("just now").to_owned(),
+        60..=3599 => tf("{n} min ago", &[("n", &(secs / 60))]),
+        3600..=86_399 => tf("{n} h ago", &[("n", &(secs / 3600))]),
+        86_400..=172_799 => t("1 day ago").to_owned(),
+        _ => tf("{n} days ago", &[("n", &(secs / 86_400))]),
     }
 }
 

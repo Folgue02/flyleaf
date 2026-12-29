@@ -12,6 +12,7 @@ use egui::{
 use egui_phosphor::regular as icons;
 
 use crate::book::{Book, Element, Kind, new_id};
+use crate::i18n::t;
 use crate::keys::{Action, Keymap, Layout};
 use crate::theme::{self, Palette, font, page_font, pal};
 
@@ -84,28 +85,28 @@ impl Tool {
 
     pub fn name(self) -> &'static str {
         match self {
-            Tool::Select => "Select and move",
-            Tool::Pan => "Pan the page (or hold Space)",
-            Tool::Pen => "Pen",
-            Tool::Eraser => "Eraser",
-            Tool::Rect => "Rectangle",
-            Tool::Ellipse => "Ellipse",
-            Tool::Diamond => "Diamond",
-            Tool::Line => "Line",
-            Tool::Arrow => "Arrow",
-            Tool::Text => "Text",
-            Tool::Note => "Sticky note",
-            Tool::UiWindow => "Window",
-            Tool::UiButton => "Button",
-            Tool::UiInput => "Text field",
-            Tool::UiCheck => "Checkbox",
-            Tool::UiRadio => "Radio button",
-            Tool::UiToggle => "Toggle",
-            Tool::UiDropdown => "Dropdown",
-            Tool::UiSlider => "Slider",
-            Tool::UiProgress => "Progress bar",
-            Tool::UiTabs => "Tabs",
-            Tool::UiPanel => "Panel",
+            Tool::Select => t("Select and move"),
+            Tool::Pan => t("Pan the page (or hold Space)"),
+            Tool::Pen => t("Pen"),
+            Tool::Eraser => t("Eraser"),
+            Tool::Rect => t("Rectangle"),
+            Tool::Ellipse => t("Ellipse"),
+            Tool::Diamond => t("Diamond"),
+            Tool::Line => t("Line"),
+            Tool::Arrow => t("Arrow"),
+            Tool::Text => t("Text"),
+            Tool::Note => t("Sticky note"),
+            Tool::UiWindow => t("Window"),
+            Tool::UiButton => t("Button"),
+            Tool::UiInput => t("Text field"),
+            Tool::UiCheck => t("Checkbox"),
+            Tool::UiRadio => t("Radio button"),
+            Tool::UiToggle => t("Toggle"),
+            Tool::UiDropdown => t("Dropdown"),
+            Tool::UiSlider => t("Slider"),
+            Tool::UiProgress => t("Progress bar"),
+            Tool::UiTabs => t("Tabs"),
+            Tool::UiPanel => t("Panel"),
         }
     }
 
@@ -1193,26 +1194,26 @@ impl Canvas {
             let single_text = self.selection.len() == 1
                 && self.find(&self.selection[0]).is_some_and(|e| e.kind.has_text());
             resp.context_menu(|ui| {
-                if single_text && ui.button("Edit text").clicked() {
+                if single_text && ui.button(t("Edit text")).clicked() {
                     action = Some(MenuAction::EditText);
                     ui.close();
                 }
-                if ui.button("Bring to front").clicked() {
+                if ui.button(t("Bring to front")).clicked() {
                     action = Some(MenuAction::Front);
                     ui.close();
                 }
-                if ui.button("Send to back").clicked() {
+                if ui.button(t("Send to back")).clicked() {
                     action = Some(MenuAction::Back);
                     ui.close();
                 }
-                if ui.button("Duplicate").clicked() {
+                if ui.button(t("Duplicate")).clicked() {
                     action = Some(MenuAction::Duplicate);
                     ui.close();
                 }
                 ui.separator();
                 let key = self.keymap.key_of(Action::Delete).map(|k| self.layout.label(k));
-                let hint = key.unwrap_or_else(|| "Del".to_owned());
-                if ui.add(egui::Button::new("Delete").shortcut_text(hint)).clicked() {
+                let hint = key.unwrap_or_else(|| t("Del").to_owned());
+                if ui.add(egui::Button::new(t("Delete")).shortcut_text(hint)).clicked() {
                     action = Some(MenuAction::Delete);
                     ui.close();
                 }
@@ -1859,13 +1860,13 @@ pub fn widget_preview(painter: &Painter, area: Rect, tool: Tool, p: &Palette) {
 
 fn default_text(kind: Kind) -> &'static str {
     match kind {
-        Kind::UiWindow => "Window",
-        Kind::UiButton => "Button",
-        Kind::UiCheck => "Checkbox",
-        Kind::UiRadio => "Option",
-        Kind::UiToggle => "Setting",
-        Kind::UiDropdown => "Choose…",
-        Kind::UiTabs => "Tab 1, Tab 2, Tab 3",
+        Kind::UiWindow => t("Window"),
+        Kind::UiButton => t("Button"),
+        Kind::UiCheck => t("Checkbox"),
+        Kind::UiRadio => t("Option"),
+        Kind::UiToggle => t("Setting"),
+        Kind::UiDropdown => t("Choose…"),
+        Kind::UiTabs => t("Tab 1, Tab 2, Tab 3"),
         _ => "",
     }
 }
