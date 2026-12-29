@@ -10,14 +10,16 @@ use egui::{
 use egui_phosphor::regular as icons;
 
 use crate::book::{self, Book, BookInfo};
+use crate::commands::{self, Command};
 use crate::connections::Connections;
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorOut};
+use crate::finder::{self, Entry, Finder};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
 use crate::picker::Picker;
 use crate::i18n::{t, tf};
 use crate::keys::LayoutWatcher;
 use crate::library::{Folder, Item, Library};
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeChoice};
 use crate::settings_dialog::{Outcome, SettingsDialog};
 use crate::theme::{self, Avatars, font, pal};
 use crate::welcome::Welcome;
@@ -65,6 +67,46 @@ pub enum Dialog {
     /// Connect Claude, or a question to take to it.
     Claude(Box<Connections>),
     Message { title: String, text: String },
+    Find(Box<Find>),
+}
+
+/// The finder for pages (or books), or the one for actions.
+pub struct Find {
+    finder: Finder<Goal>,
+    actions: bool,
+    /// The page that was open, to return to: moving through the list shows
+    /// each page behind it.
+    origin: Option<String>,
+}
+
+enum Goal {
+    Page(String),
+    Book(String),
+    Action(Command),
+}
+
+fn new_book_dialog() -> Dialog {
+    Dialog::Prompt {
+        title: t("New book").to_owned(),
+        label: t("Title").to_owned(),
+        text: t("Untitled book").to_owned(),
+        action: PromptAction::NewBook,
+        focus: true,
+    }
+}
+
+fn new_folder_dialog() -> Dialog {
+    Dialog::Prompt {
+        title: t("New folder").to_owned(),
+        label: t("Name").to_owned(),
+        text: String::new(),
+        action: PromptAction::NewFolder,
+        focus: true,
+    }
+}
+
+fn join_dialog() -> Dialog {
+    Dialog::Join { code: String::new(), password: String::new(), error: None }
 }
 
 enum ShareCmd {
@@ -176,6 +218,99 @@ impl App {
         }
     }
 
+    /// Ctrl P finds a page (or a book, among the books) and Ctrl Shift P an
+    /// action. The same keys close the finder again.
+    fn find_shortcuts(&mut self, ctx: &Context) {
+        // With Shift first: the other one would take it too.
+        let pressed = |shortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
+        let actions = pressed(&commands::FIND_ACTION);
+        if !actions && !pressed(&commands::FIND_PLACE) {
+            return;
+        }
+        let mut open = true;
+        match &self.dialog {
+            Some(Dialog::Find(find)) => {
+                open = find.actions != actions;
+                let origin = find.origin.clone();
+                self.dialog = None;
+                if let Some(editor) = &mut self.editor {
+                    editor.page = origin;
+                }
+            }
+            Some(_) => return,
+            None => {}
+        }
+        if open {
+            self.open_finder(ctx, actions);
+        }
+    }
+
+    fn open_finder(&mut self, ctx: &Context, actions: bool) {
+        fn goals<T>(entries: Vec<Entry<T>>, goal: impl Fn(T) -> Goal) -> Vec<Entry<Goal>> {
+            let turn = |e: Entry<T>| Entry { icon: e.icon, name: e.name, place: e.place, keys: e.keys, value: goal(e.value) };
+            entries.into_iter().map(turn).collect()
+        }
+        let (hint, entries) = match &self.editor {
+            _ if actions => {
+                let commands = self.editor.as_ref().map_or(Command::LIBRARY.to_vec(), |editor| editor.commands());
+                let entry = |c: Command| c.entry(ctx, &self.settings, self.editor.is_some());
+                (t("Find an action"), goals(commands.into_iter().map(entry).collect(), Goal::Action))
+            }
+            Some(editor) => (t("Find a page"), goals(editor.page_entries(), Goal::Page)),
+            None => {
+                let entry = |b: &BookInfo| Entry {
+                    icon: icons::NOTEBOOK,
+                    name: b.title.clone(),
+                    place: self.library.trail_name(self.library.place(&b.id)),
+                    keys: String::new(),
+                    value: Goal::Book(b.id.clone()),
+                };
+                (t("Find a book"), self.books.iter().map(entry).collect())
+            }
+        };
+        let origin = self.editor.as_ref().and_then(|editor| editor.page.clone());
+        self.dialog = Some(Dialog::Find(Box::new(Find { finder: Finder::new(hint, entries), actions, origin })));
+    }
+
+    fn run_command(&mut self, ctx: &Context, command: Command) {
+        match command {
+            Command::FindPlace => self.open_finder(ctx, false),
+            Command::LightOrDark => {
+                let dark = theme::pal_ctx(ctx).dark;
+                self.settings.theme = if dark { ThemeChoice::Light } else { ThemeChoice::Dark };
+                self.settings.save();
+                self.settings.apply(ctx);
+            }
+            Command::Settings => {
+                self.dialog = Some(Dialog::Settings(Box::new(SettingsDialog::new(&self.settings))));
+            }
+            Command::NewBook => self.dialog = Some(new_book_dialog()),
+            Command::NewFolder => self.dialog = Some(new_folder_dialog()),
+            Command::JoinBook => self.dialog = Some(join_dialog()),
+            _ => {
+                let Some(editor) = &mut self.editor else { return };
+                let mut out = EditorOut::default();
+                editor.run(ctx, command, &mut self.settings, &mut out);
+                self.finish(out, ctx);
+            }
+        }
+    }
+
+    /// Do what the editor asked for.
+    fn finish(&mut self, out: EditorOut, ctx: &Context) {
+        if out.settings_changed {
+            self.settings.save();
+        }
+        if let Some(dialog) = out.dialog {
+            self.dialog = Some(dialog);
+        } else if out.find {
+            self.open_finder(ctx, false);
+        }
+        if out.close {
+            self.close_editor();
+        }
+    }
+
     fn close_editor(&mut self) {
         // Dropping the editor saves the book and ends any session.
         self.editor = None;
@@ -276,32 +411,16 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(12.0);
                     if theme::button(ui, &format!("{} {}", icons::NOTEBOOK, t("New book"))).clicked() {
-                        self.dialog = Some(Dialog::Prompt {
-                            title: t("New book").to_owned(),
-                            label: t("Title").to_owned(),
-                            text: t("Untitled book").to_owned(),
-                            action: PromptAction::NewBook,
-                            focus: true,
-                        });
+                        self.dialog = Some(new_book_dialog());
                     }
                     if theme::button(ui, &format!("{} {}", icons::FOLDER_PLUS, t("New folder"))).clicked() {
-                        self.dialog = Some(Dialog::Prompt {
-                            title: t("New folder").to_owned(),
-                            label: t("Name").to_owned(),
-                            text: String::new(),
-                            action: PromptAction::NewFolder,
-                            focus: true,
-                        });
+                        self.dialog = Some(new_folder_dialog());
                     }
                     if theme::button(ui, &format!("{} {}", icons::USERS, t("Join a shared book")))
                         .on_hover_text(t("Enter an invite code somebody sent you"))
                         .clicked()
                     {
-                        self.dialog = Some(Dialog::Join {
-                            code: String::new(),
-                            password: String::new(),
-                            error: None,
-                        });
+                        self.dialog = Some(join_dialog());
                     }
                 });
             },
@@ -607,6 +726,38 @@ impl App {
                     theme::dialog_buttons(ui, &["OK"])
                 });
                 close = clicked.is_some() || x;
+            }
+
+            Dialog::Find(find) => {
+                let outcome = find.finder.show(ctx);
+                // The chosen page shows behind the list; otherwise the page
+                // that was open does.
+                let shown = match find.finder.chosen() {
+                    Some(Goal::Page(id)) if find.finder.touched && !matches!(outcome, finder::Outcome::Cancelled) => {
+                        Some(id.clone())
+                    }
+                    _ => find.origin.clone(),
+                };
+                if let Some(editor) = &mut self.editor
+                    && editor.page != shown
+                {
+                    editor.page = shown;
+                    ctx.request_repaint();
+                }
+                close = !matches!(outcome, finder::Outcome::Open);
+                if matches!(outcome, finder::Outcome::Chosen) {
+                    match find.finder.chosen() {
+                        Some(Goal::Page(id)) => {
+                            if let Some(editor) = &mut self.editor {
+                                editor.go_to(id);
+                            }
+                        }
+                        Some(Goal::Book(id)) => self.open_book(id),
+                        Some(Goal::Action(command)) => self.run_command(ctx, *command),
+                        None => {}
+                    }
+                    ctx.request_repaint();
+                }
             }
 
             Dialog::Share { password } => match &mut self.editor {
@@ -1132,18 +1283,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.scale_shortcuts(&ctx);
+        self.find_shortcuts(&ctx);
 
-        let mut close = false;
         if let Some(editor) = &mut self.editor {
             editor.canvas.keys_enabled = self.dialog.is_none();
             let out = editor.ui(ui, &mut self.settings);
-            if out.settings_changed {
-                self.settings.save();
-            }
-            if let Some(dialog) = out.dialog {
-                self.dialog = Some(dialog);
-            }
-            close = out.close;
+            self.finish(out, &ctx);
         } else {
             // Only here, so that it never changes a book that is open.
             match self.icon_picker.take() {
@@ -1152,9 +1297,6 @@ impl eframe::App for App {
                 None => {}
             }
             self.library_ui(ui);
-        }
-        if close {
-            self.close_editor();
         }
 
         self.show_dialog(&ctx);

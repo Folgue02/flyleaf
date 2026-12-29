@@ -12,8 +12,10 @@ use egui::{
 use crate::app::{ConfirmAction, Dialog, PromptAction};
 use egui_phosphor::regular as icons;
 
-use crate::book::{Book, Chapter, Comment, Element, ElementWire, Kind, ago, branch, now_ms};
+use crate::book::{Book, Chapter, PageInfo, Comment, Element, ElementWire, Kind, ago, branch, now_ms};
 use crate::canvas::{Canvas, RemoteCursor, ShownStyle, Style, Tool, adapt, fill_ink, widget_preview};
+use crate::commands::{self, Command};
+use crate::finder::Entry;
 use crate::i18n::{t, tf};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
 use crate::picker::Picker;
@@ -58,6 +60,8 @@ pub struct EditorOut {
     /// Go back to the library.
     pub close: bool,
     pub dialog: Option<Dialog>,
+    /// Open the page finder.
+    pub find: bool,
     pub settings_changed: bool,
 }
 
@@ -87,6 +91,8 @@ enum OutlineAction {
 pub struct Editor {
     pub book: Book,
     pub page: Option<String>,
+    /// Pages in the order they were last looked at, the latest first.
+    recent: Vec<String>,
     pub canvas: Canvas,
     pub session: Option<Session>,
     pub chat: Vec<ChatLine>,
@@ -139,6 +145,7 @@ impl Editor {
         Self {
             book,
             page,
+            recent: Vec::new(),
             canvas: Canvas::default(),
             session,
             chat,
@@ -369,6 +376,14 @@ impl Editor {
         if !self.page.as_ref().is_some_and(exists) {
             self.page =
                 outline.iter().flat_map(|c| c.pages.iter()).next().map(|p| p.id.clone());
+        }
+
+        // Not while a dialog is open: the page may only be a preview then.
+        if self.canvas.keys_enabled && self.page.as_ref() != self.recent.first() {
+            if let Some(page) = self.page.clone() {
+                self.recent.retain(|id| id != &page);
+                self.recent.insert(0, page);
+            }
         }
 
         self.take_pictures();
@@ -674,13 +689,7 @@ impl Editor {
                     )
                     .sense(Sense::click());
                     if ui.add(label).on_hover_text(t("Click to rename this book")).clicked() {
-                        out.dialog = Some(Dialog::Prompt {
-                            title: t("Rename book").to_owned(),
-                            label: t("Title").to_owned(),
-                            text: title,
-                            action: PromptAction::RenameOpenBook,
-                            focus: true,
-                        });
+                        out.dialog = Some(rename_book_dialog(title));
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1084,6 +1093,11 @@ impl Editor {
                         if ui.small_button(t("+ Section")).clicked() {
                             action = Some(OutlineAction::AddChapter(String::new()));
                         }
+                        let keys = ui.ctx().format_shortcut(&commands::FIND_PLACE);
+                        let tip = format!("{} ({keys})", t("Go to page"));
+                        if ui.small_button(icons::MAGNIFYING_GLASS).on_hover_text(tip).clicked() {
+                            out.find = true;
+                        }
                     });
                 });
                 ui.add_space(4.0);
@@ -1111,13 +1125,7 @@ impl Editor {
                             self.open_comments = true;
                         }
                         if row.double_clicked() {
-                            out.dialog = Some(Dialog::Prompt {
-                                title: t("Rename section").to_owned(),
-                                label: t("Name").to_owned(),
-                                text: chapter.title.clone(),
-                                action: PromptAction::RenameChapter(chapter.id.clone()),
-                                focus: true,
-                            });
+                            out.dialog = Some(rename_section_dialog(chapter));
                         } else if row.clicked() {
                             if open {
                                 self.collapsed.insert(chapter.id.clone());
@@ -1140,13 +1148,7 @@ impl Editor {
                                 ui.close();
                             }
                             if ui.button(t("Rename…")).clicked() {
-                                out.dialog = Some(Dialog::Prompt {
-                                    title: t("Rename section").to_owned(),
-                                    label: t("Name").to_owned(),
-                                    text: chapter.title.clone(),
-                                    action: PromptAction::RenameChapter(chapter.id.clone()),
-                                    focus: true,
-                                });
+                                out.dialog = Some(rename_section_dialog(chapter));
                                 ui.close();
                             }
                             if ui.button(t("Move up")).clicked() {
@@ -1175,24 +1177,7 @@ impl Editor {
                             });
                             ui.separator();
                             if ui.button(t("Delete section…")).clicked() {
-                                let inside = branch(outline, &chapter.id);
-                                let pages: usize = inside.iter().map(|c| c.pages.len()).sum();
-                                let title = &chapter.title;
-                                let message = match inside.len() - 1 {
-                                    0 => tf(
-                                        "Delete \"{title}\" and its pages ({pages})?",
-                                        &[("title", title), ("pages", &pages)],
-                                    ),
-                                    n => tf(
-                                        "Delete \"{title}\", its subsections ({n}) and all their pages ({pages})?",
-                                        &[("title", title), ("n", &n), ("pages", &pages)],
-                                    ),
-                                };
-                                out.dialog = Some(Dialog::Confirm {
-                                    title: t("Delete section").to_owned(),
-                                    message,
-                                    action: ConfirmAction::DeleteChapter(chapter.id.clone()),
-                                });
+                                out.dialog = Some(delete_section_dialog(outline, chapter));
                                 ui.close();
                             }
                         });
@@ -1221,25 +1206,13 @@ impl Editor {
                                 }
                             }
                             if row.double_clicked() {
-                                out.dialog = Some(Dialog::Prompt {
-                                    title: t("Rename page").to_owned(),
-                                    label: t("Title").to_owned(),
-                                    text: page.title.clone(),
-                                    action: PromptAction::RenamePage(page.id.clone()),
-                                    focus: true,
-                                });
+                                out.dialog = Some(rename_page_dialog(page));
                             } else if row.clicked() {
                                 action = Some(OutlineAction::Select(page.id.clone()));
                             }
                             row.context_menu(|ui| {
                                 if ui.button(t("Rename…")).clicked() {
-                                    out.dialog = Some(Dialog::Prompt {
-                                        title: t("Rename page").to_owned(),
-                                        label: t("Title").to_owned(),
-                                        text: page.title.clone(),
-                                        action: PromptAction::RenamePage(page.id.clone()),
-                                        focus: true,
-                                    });
+                                    out.dialog = Some(rename_page_dialog(page));
                                     ui.close();
                                 }
                                 if ui.button(t("Comments")).clicked() {
@@ -1265,11 +1238,7 @@ impl Editor {
                                 });
                                 ui.separator();
                                 if ui.button(t("Delete page…")).clicked() {
-                                    out.dialog = Some(Dialog::Confirm {
-                                        title: t("Delete page").to_owned(),
-                                        message: tf("Delete the page \"{title}\"?", &[("title", &page.title)]),
-                                        action: ConfirmAction::DeletePage(page.id.clone()),
-                                    });
+                                    out.dialog = Some(delete_page_dialog(page));
                                     ui.close();
                                 }
                             });
@@ -1297,31 +1266,8 @@ impl Editor {
             self.comment_section = None;
         }
         match action {
-            Some(OutlineAction::AddChapter(parent)) => {
-                let n = outline.iter().filter(|c| c.parent == parent).count() + 1;
-                let (title, word) = if parent.is_empty() {
-                    (t("New section"), t("Section"))
-                } else {
-                    (t("New subsection"), t("Subsection"))
-                };
-                out.dialog = Some(Dialog::Prompt {
-                    title: title.to_owned(),
-                    label: t("Name").to_owned(),
-                    text: format!("{word} {n}"),
-                    action: PromptAction::NewChapter(parent),
-                    focus: true,
-                });
-            }
-            Some(OutlineAction::AddPage(chapter)) => {
-                let n = outline.iter().find(|c| c.id == chapter).map_or(0, |c| c.pages.len());
-                out.dialog = Some(Dialog::Prompt {
-                    title: t("New page").to_owned(),
-                    label: t("Title").to_owned(),
-                    text: tf("Page {n}", &[("n", &(n + 1))]),
-                    action: PromptAction::NewPage(chapter),
-                    focus: true,
-                });
-            }
+            Some(OutlineAction::AddChapter(parent)) => out.dialog = Some(new_section_dialog(outline, parent)),
+            Some(OutlineAction::AddPage(chapter)) => out.dialog = Some(new_page_dialog(outline, chapter)),
             Some(OutlineAction::Select(page)) => self.page = Some(page),
             Some(OutlineAction::MovePage(page, delta)) => self.book.move_page(&page, delta),
             Some(OutlineAction::MovePageTo(page, chapter)) => self.book.move_page_to(&page, &chapter),
@@ -1332,6 +1278,150 @@ impl Editor {
             }
             None => {}
         }
+    }
+
+    /// All pages for the finder: the ones looked at last come first, and the
+    /// current one last, so that Enter alone goes back to the page before.
+    pub fn page_entries(&self) -> Vec<Entry<String>> {
+        let outline = self.book.outline();
+        let mut entries = Vec::new();
+        // The names of the sections around the current one.
+        let mut trail: Vec<&str> = Vec::new();
+        for section in &outline {
+            trail.truncate(section.depth);
+            trail.push(&section.title);
+            for page in &section.pages {
+                entries.push(Entry {
+                    icon: icons::FILE,
+                    name: page.title.clone(),
+                    place: trail.join(" / "),
+                    keys: String::new(),
+                    value: page.id.clone(),
+                });
+            }
+        }
+        entries.sort_by_key(|entry| {
+            if Some(&entry.value) == self.page.as_ref() {
+                return (1, 0);
+            }
+            (0, self.recent.iter().position(|id| id == &entry.value).unwrap_or(usize::MAX))
+        });
+        entries
+    }
+
+    /// Go to a page and show where it is in the outline.
+    pub fn go_to(&mut self, page: &str) {
+        let outline = self.book.outline();
+        let mut section = outline.iter().find(|c| c.pages.iter().any(|p| p.id == page));
+        if section.is_none() {
+            return;
+        }
+        while let Some(open) = section {
+            self.collapsed.remove(&open.id);
+            section = outline.iter().find(|c| c.id == open.parent);
+        }
+        self.page = Some(page.to_owned());
+        self.comment_section = None;
+    }
+
+    /// The actions that can be done right now.
+    pub fn commands(&self) -> Vec<Command> {
+        use Command::*;
+        let outline = self.book.outline();
+        let has_page = self.page.is_some();
+        let selected = has_page && !self.canvas.selection.is_empty();
+        let tools = crate::keys::Action::all().filter(|a| *a != crate::keys::Action::Delete).map(Key);
+        let some = |on: bool, commands: &[Command]| if on { commands.to_vec() } else { Vec::new() };
+        let mut list = vec![FindPlace];
+        list.extend(some(!outline.is_empty(), &[NewPage]));
+        list.extend(some(has_page, &[RenamePage, MovePageUp, MovePageDown, DeletePage]));
+        list.push(NewSection);
+        list.extend(some(has_page, &[NewSubsection, RenameSection, DeleteSection, InsertPicture]));
+        list.extend(some(self.book.can_undo(), &[Undo]));
+        list.extend(some(self.book.can_redo(), &[Redo]));
+        list.extend(some(has_page, &[SelectAll]));
+        list.extend(some(selected, &[Duplicate, DeleteSelection]));
+        list.extend([ZoomIn, ZoomOut, ResetView, Comments]);
+        list.extend(some(self.session.is_some(), &[Chat]));
+        list.extend([Share, AskClaude, Versions, RenameBook, BookIcon, Widgets, Grid, Minimap]);
+        list.extend([LightOrDark, Settings, CloseBook]);
+        list.extend(tools);
+        list
+    }
+
+    /// Do one of [`Self::commands`]. Those that need no book are the app's.
+    pub fn run(&mut self, ctx: &egui::Context, command: Command, settings: &mut Settings, out: &mut EditorOut) {
+        let outline = self.book.outline();
+        let page_id = self.page.clone();
+        let is_current = |page: &&PageInfo| Some(&page.id) == page_id.as_ref();
+        let section = outline.iter().find(|c| c.pages.iter().any(|p| is_current(&p)));
+        let page = section.and_then(|c| c.pages.iter().find(is_current));
+        match command {
+            Command::NewPage => {
+                out.dialog = section.or(outline.first()).map(|c| new_page_dialog(&outline, c.id.clone()));
+            }
+            Command::RenamePage => out.dialog = page.map(rename_page_dialog),
+            Command::DeletePage => out.dialog = page.map(delete_page_dialog),
+            Command::MovePageUp | Command::MovePageDown => {
+                if let Some(page) = page {
+                    self.book.move_page(&page.id, if command == Command::MovePageUp { -1 } else { 1 });
+                }
+            }
+            Command::NewSection => out.dialog = Some(new_section_dialog(&outline, String::new())),
+            Command::NewSubsection => out.dialog = section.map(|c| new_section_dialog(&outline, c.id.clone())),
+            Command::RenameSection => out.dialog = section.map(rename_section_dialog),
+            Command::DeleteSection => out.dialog = section.map(|c| delete_section_dialog(&outline, c)),
+            Command::RenameBook => out.dialog = Some(rename_book_dialog(self.book.title())),
+            Command::BookIcon => self.icon_picker.open_picture(ctx, |file| theme::square_picture(&file)),
+            Command::InsertPicture => self.image_picker.open_picture(ctx, std::fs::read),
+            Command::Undo => {
+                self.book.undo();
+            }
+            Command::Redo => {
+                self.book.redo();
+            }
+            Command::SelectAll => self.canvas.select_all(),
+            Command::Duplicate => {
+                if let Some(page) = page {
+                    self.canvas.duplicate_selection(&mut self.book, &page.id);
+                }
+            }
+            Command::DeleteSelection => {
+                if let Some(page) = page {
+                    self.canvas.delete_selection(&mut self.book, &page.id);
+                }
+            }
+            Command::ZoomIn => self.canvas.zoom_by(1.25),
+            Command::ZoomOut => self.canvas.zoom_by(0.8),
+            Command::ResetView => self.canvas.reset_view(),
+            Command::Widgets => settings.show_widgets = !settings.show_widgets,
+            Command::Grid => settings.show_grid = !settings.show_grid,
+            Command::Minimap => settings.show_minimap = !settings.show_minimap,
+            Command::Comments | Command::Chat => {
+                let tab = if command == Command::Chat { SideTab::Chat } else { SideTab::Comments };
+                settings.chat_open = !(settings.chat_open && self.side_tab == tab);
+                self.side_tab = tab;
+                self.comment_section = None;
+            }
+            Command::Share => out.dialog = Some(Dialog::Share { password: String::new() }),
+            Command::AskClaude => {
+                out.dialog = Some(Dialog::Claude(Box::new(crate::connections::Connections::new())));
+            }
+            Command::Versions => out.dialog = Some(Dialog::Versions { name: String::new() }),
+            Command::CloseBook => out.close = true,
+            Command::Key(crate::keys::Action::Tool(tool)) => self.canvas.tool = tool,
+            Command::Key(crate::keys::Action::Delete)
+            | Command::FindPlace
+            | Command::LightOrDark
+            | Command::Settings
+            | Command::NewBook
+            | Command::NewFolder
+            | Command::JoinBook => {}
+        }
+        out.settings_changed |= matches!(
+            command,
+            Command::Widgets | Command::Grid | Command::Minimap | Command::Comments | Command::Chat
+        );
     }
 
     /// Add a section, with a first page to write on, and go to it.
@@ -1717,6 +1807,64 @@ impl Editor {
 /// A section's name in a menu, set in to show how deep it is.
 fn nested_name(chapter: &Chapter) -> String {
     format!("{}{}  {}", "    ".repeat(chapter.depth), icons::FOLDER_SIMPLE, chapter.title)
+}
+
+fn prompt(title: &str, label: &str, text: String, action: PromptAction) -> Dialog {
+    Dialog::Prompt { title: title.to_owned(), label: label.to_owned(), text, action, focus: true }
+}
+
+fn rename_book_dialog(title: String) -> Dialog {
+    prompt(t("Rename book"), t("Title"), title, PromptAction::RenameOpenBook)
+}
+
+fn rename_page_dialog(page: &PageInfo) -> Dialog {
+    prompt(t("Rename page"), t("Title"), page.title.clone(), PromptAction::RenamePage(page.id.clone()))
+}
+
+fn rename_section_dialog(section: &Chapter) -> Dialog {
+    prompt(t("Rename section"), t("Name"), section.title.clone(), PromptAction::RenameChapter(section.id.clone()))
+}
+
+/// A new section inside `parent`, or at the top.
+fn new_section_dialog(outline: &[Chapter], parent: String) -> Dialog {
+    let n = outline.iter().filter(|c| c.parent == parent).count() + 1;
+    let (title, word) = if parent.is_empty() {
+        (t("New section"), t("Section"))
+    } else {
+        (t("New subsection"), t("Subsection"))
+    };
+    prompt(title, t("Name"), format!("{word} {n}"), PromptAction::NewChapter(parent))
+}
+
+fn new_page_dialog(outline: &[Chapter], section: String) -> Dialog {
+    let n = outline.iter().find(|c| c.id == section).map_or(0, |c| c.pages.len());
+    prompt(t("New page"), t("Title"), tf("Page {n}", &[("n", &(n + 1))]), PromptAction::NewPage(section))
+}
+
+fn delete_page_dialog(page: &PageInfo) -> Dialog {
+    Dialog::Confirm {
+        title: t("Delete page").to_owned(),
+        message: tf("Delete the page \"{title}\"?", &[("title", &page.title)]),
+        action: ConfirmAction::DeletePage(page.id.clone()),
+    }
+}
+
+fn delete_section_dialog(outline: &[Chapter], section: &Chapter) -> Dialog {
+    let inside = branch(outline, &section.id);
+    let pages: usize = inside.iter().map(|c| c.pages.len()).sum();
+    let title = &section.title;
+    let message = match inside.len() - 1 {
+        0 => tf("Delete \"{title}\" and its pages ({pages})?", &[("title", title), ("pages", &pages)]),
+        n => tf(
+            "Delete \"{title}\", its subsections ({n}) and all their pages ({pages})?",
+            &[("title", title), ("n", &n), ("pages", &pages)],
+        ),
+    };
+    Dialog::Confirm {
+        title: t("Delete section").to_owned(),
+        message,
+        action: ConfirmAction::DeleteChapter(section.id.clone()),
+    }
 }
 
 /// Keep collaborator names readable on the dark panel.

@@ -504,6 +504,9 @@ impl SettingsDialog {
             t("Dropping a tool on a key that is in use swaps the two. Delete, Backspace, Esc, \
              Space and the Ctrl shortcuts always stay the same."),
         );
+        let keys = |shortcut| ui.ctx().format_shortcut(shortcut);
+        let (page, action) = (keys(&crate::commands::FIND_PLACE), keys(&crate::commands::FIND_ACTION));
+        hint(ui, &tf("{page} finds a page, {action} finds an action.", &[("page", &page), ("action", &action)]));
 
         if let Some(action) = self.dragging {
             if let Some(at) = pointer {

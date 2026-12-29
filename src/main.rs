@@ -10,6 +10,9 @@
 //! - `assistants` connecting Claude's apps, and disconnecting them
 //! - `connections` the buttons for that
 //! - `export`   pages, sections and books described in Markdown, for `mcp`
+//! - `finder`   the box that finds pages and actions as you type
+//! - `fuzzy`    the matching behind it
+//! - `commands` the actions it offers
 //! - `app`      screen routing (library / editor) and dialogs
 //! - `i18n`     the languages of the interface
 //! - `library`  folders for the books on this computer
@@ -27,10 +30,13 @@ mod app;
 mod assistants;
 mod book;
 mod canvas;
+mod commands;
 mod connections;
 mod editor;
 mod export;
+mod finder;
 mod flood;
+mod fuzzy;
 mod i18n;
 mod keys;
 mod library;

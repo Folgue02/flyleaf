@@ -906,6 +906,11 @@ impl Canvas {
         }
     }
 
+    pub fn select_all(&mut self) {
+        self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
+        self.tool = Tool::Select;
+    }
+
     pub fn delete_selection(&mut self, book: &mut Book, page: &str) {
         if self.selection.is_empty() {
             return;
@@ -1037,7 +1042,7 @@ impl Canvas {
         self.commit(book, page);
     }
 
-    fn duplicate_selection(&mut self, book: &mut Book, page: &str) {
+    pub fn duplicate_selection(&mut self, book: &mut Book, page: &str) {
         let ids = self.with_contents(&self.selection);
         let renamed: HashMap<String, String> =
             ids.iter().map(|id| (id.clone(), new_id())).collect();
@@ -1479,8 +1484,7 @@ impl Canvas {
             self.duplicate_selection(book, page);
         }
         if all {
-            self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
-            self.tool = Tool::Select;
+            self.select_all();
         }
         if esc {
             self.selection.clear();
