@@ -170,6 +170,8 @@ impl App {
         fonts.families.insert(egui::FontFamily::Name(theme::PAGE_FONT.into()), page);
         cc.egui_ctx.set_fonts(fonts);
         settings.apply(&cc.egui_ctx);
+        // Aside, as starting Claude Code can take a moment.
+        std::thread::spawn(crate::assistants::repair_connections);
         let dialog = (!settings.welcomed).then(|| Dialog::Welcome(Box::new(Welcome::new(&settings))));
         Self {
             settings,

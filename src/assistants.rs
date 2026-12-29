@@ -37,7 +37,10 @@ fn config_path() -> Option<PathBuf> {
 
 fn this_program() -> Result<String> {
     let exe = std::env::current_exe().context(t("could not find where Flyleaf is installed"))?;
-    Ok(exe.to_string_lossy().into_owned())
+    let exe = exe.to_string_lossy().into_owned();
+    // What Linux adds once an update has replaced the file of a program that
+    // is still open.
+    Ok(exe.strip_suffix(" (deleted)").map(str::to_owned).unwrap_or(exe))
 }
 
 /// The settings file as a JSON object; empty when the file does not exist.
@@ -87,19 +90,25 @@ impl App {
         }
     }
 
-    pub fn status(self) -> Status {
+    /// The program that our entry starts, if there is one.
+    fn connected_program(self) -> Option<String> {
         let map = match self {
-            App::Desktop if !claude_dir().is_some_and(|dir| dir.is_dir()) => return Status::NotInstalled,
             App::Desktop => read().unwrap_or_default(),
-            App::Code if claude_code().is_none() => return Status::NotInstalled,
             App::Code => claude_code_settings(),
         };
-        let command = map
-            .get("mcpServers")
-            .and_then(|servers| servers.get(ENTRY))
-            .and_then(|entry| entry.get("command"))
-            .and_then(Value::as_str);
-        match (command, this_program()) {
+        let entry = map.get("mcpServers")?.get(ENTRY)?;
+        Some(entry.get("command")?.as_str()?.to_owned())
+    }
+
+    pub fn status(self) -> Status {
+        let installed = match self {
+            App::Desktop => claude_dir().is_some_and(|dir| dir.is_dir()),
+            App::Code => claude_code().is_some(),
+        };
+        if !installed {
+            return Status::NotInstalled;
+        }
+        match (self.connected_program(), this_program()) {
             (None, _) => Status::Disconnected,
             (Some(command), Ok(exe)) if command == exe => Status::Connected,
             (Some(_), _) => Status::Stale,
@@ -120,11 +129,18 @@ impl App {
                 write(map)
             }
             App::Code => {
+                let add = |program: &str| {
+                    run_claude_code(&["mcp", "add", "--scope", "user", ENTRY, "--", program, "mcp"], None)
+                };
                 // It refuses to replace an entry that is already there.
-                if self.status() != Status::Disconnected {
-                    self.disconnect()?;
-                }
-                run_claude_code(&["mcp", "add", "--scope", "user", ENTRY, "--", &exe, "mcp"], None)
+                let before = self.connected_program();
+                self.disconnect()?;
+                add(&exe).inspect_err(|_| {
+                    // Better the old connection than none.
+                    if let Some(before) = &before {
+                        let _ = add(before);
+                    }
+                })
             }
         }
     }
@@ -156,6 +172,30 @@ impl App {
                     run_claude_code(&["mcp", "remove", "--scope", "user", ENTRY], None)?;
                 }
                 Ok(())
+            }
+        }
+    }
+}
+
+/// Point connections at this program if Flyleaf was moved: that is, if the one
+/// they start no longer exists. Another copy that still does is left alone,
+/// and so are apps that were never connected.
+pub fn repair_connections() {
+    let Ok(exe) = this_program() else { return };
+    // Neither a copy being worked on, nor one that macOS runs from a temporary
+    // place until it is moved to Applications.
+    if cfg!(debug_assertions) || exe.contains("/AppTranslocation/") {
+        return;
+    }
+    for app in App::ALL {
+        let gone = app.connected_program().is_some_and(|program| {
+            let program = Path::new(&program);
+            program.is_absolute() && matches!(program.try_exists(), Ok(false))
+        });
+        if gone && app.status() == Status::Stale {
+            // If it fails, the connection window still offers to do it.
+            if let Err(e) = app.connect() {
+                eprintln!("The connection to {} could not be repaired: {e:#}", app.name());
             }
         }
     }

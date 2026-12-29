@@ -7,6 +7,7 @@
 //! - `flood`    the flood fill behind the paint bucket
 //! - `render`   pictures of pages, drawn without a window
 //! - `mcp`      `flyleaf mcp`: lets AI assistants read books
+//! - `handover` lets a running `flyleaf mcp` follow updates
 //! - `assistants` connecting Claude's apps, and disconnecting them
 //! - `connections` the buttons for that
 //! - `export`   pages, sections and books described in Markdown, for `mcp`
@@ -39,6 +40,7 @@ mod finder;
 mod fit;
 mod flood;
 mod fuzzy;
+mod handover;
 mod i18n;
 mod keys;
 mod library;
