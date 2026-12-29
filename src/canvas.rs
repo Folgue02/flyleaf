@@ -438,6 +438,43 @@ fn paint_inside(painter: &Painter, outline: &[Pos2], color: Color32) {
     painter.add(Shape::mesh(mesh));
 }
 
+/// The cursor of the paint bucket: a tipped bucket with a drop of its colour
+/// running out. The end of the drop is the point that gets filled. Faded where
+/// there is nothing to fill; a struck-out drop takes fills away.
+fn paint_bucket(ctx: &egui::Context, at: Pos2, color: Option<Color32>, works: bool) {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("bucket-cursor"));
+    let mut painter = ctx.layer_painter(layer);
+    if !works {
+        painter.multiply_opacity(0.45);
+    }
+    let dark = Color32::from_rgb(0x20, 0x20, 0x20);
+    let spot = |x: f32, y: f32| at + vec2(x, y);
+    // Dark lines inside a white rim show up on any page.
+    let rim = Stroke::new(3.5, Color32::WHITE);
+    let line = Stroke::new(1.4, dark);
+
+    let pot = vec![spot(-11.0, -23.0), spot(-1.5, -12.5), spot(-11.0, -3.5), spot(-20.5, -13.0)];
+    let handle = [spot(-17.5, -22.5), spot(-11.0, -15.5)];
+    let drop: Vec<Pos2> = std::iter::once(spot(0.0, -10.5))
+        .chain((0..=10).map(|i| {
+            let angle = (-20.0 + 22.0 * i as f32).to_radians();
+            spot(3.6 * angle.cos(), -3.6 + 3.6 * angle.sin())
+        }))
+        .collect();
+
+    painter.add(Shape::closed_line(pot.clone(), rim));
+    painter.line_segment(handle, rim);
+    painter.add(Shape::closed_line(drop.clone(), rim));
+    painter.add(Shape::convex_polygon(pot, Color32::WHITE, line));
+    painter.line_segment(handle, line);
+    painter.circle_filled(handle[1], 1.8, dark);
+    painter.add(Shape::convex_polygon(drop, color.unwrap_or(Color32::WHITE), line));
+    if color.is_none() {
+        let red = Stroke::new(1.6, Color32::from_rgb(0xD8, 0x4A, 0x38));
+        painter.line_segment([spot(-4.0, 0.5), spot(4.0, -8.5)], red);
+    }
+}
+
 fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
     match el.kind {
         Kind::Line | Kind::Arrow => {
@@ -1273,7 +1310,19 @@ impl Canvas {
 
         if resp.hovered() || resp.dragged() {
             let hover = resp.hover_pos().map(|s| view.w(s));
-            ctx.set_cursor_icon(self.cursor_icon(&resp, panning, hover, tol));
+            let mut icon = self.cursor_icon(&resp, panning, hover, tol);
+            // Systems have no paint bucket among their cursors, so that one is
+            // drawn here in place of theirs.
+            if icon == CursorIcon::None {
+                match resp.hover_pos() {
+                    Some(at) => {
+                        let works = self.fill_target(view.w(at)).is_some();
+                        paint_bucket(&ctx, at, self.fill.map(|c| adapt(c, p.dark)), works);
+                    }
+                    None => icon = CursorIcon::Default,
+                }
+            }
+            ctx.set_cursor_icon(icon);
         }
 
         // ----------------------------------------------------------- tools
@@ -1724,10 +1773,8 @@ impl Canvas {
             Tool::Text => CursorIcon::Text,
             // The eraser shows when it is over something it would remove.
             Tool::Eraser if over.is_some() => CursorIcon::NotAllowed,
-            Tool::Fill if hover.is_some_and(|at| self.fill_target(at).is_some()) => {
-                CursorIcon::PointingHand
-            }
-            Tool::Fill => CursorIcon::Default,
+            // Drawn by the canvas itself.
+            Tool::Fill => CursorIcon::None,
             Tool::Pan => CursorIcon::Grab,
             _ => CursorIcon::Crosshair,
         }
