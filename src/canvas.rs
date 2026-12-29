@@ -224,6 +224,8 @@ enum MenuAction {
 
 pub struct Canvas {
     pub tool: Tool,
+    /// The tool as of the last frame, to notice a switch.
+    last_tool: Tool,
     pub pan: Vec2,
     pub zoom: f32,
     pub selection: Vec<String>,
@@ -250,6 +252,7 @@ impl Default for Canvas {
     fn default() -> Self {
         Self {
             tool: Tool::Select,
+            last_tool: Tool::Select,
             pan: vec2(40.0, 40.0),
             zoom: 1.0,
             selection: Vec::new(),
@@ -611,6 +614,7 @@ impl Canvas {
         if !copies.is_empty() {
             self.commit(book, page);
             self.selection = copies;
+            self.tool = Tool::Select;
         }
     }
 
@@ -964,6 +968,7 @@ impl Canvas {
         }
         if all {
             self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
+            self.tool = Tool::Select;
         }
         if esc {
             self.selection.clear();
@@ -975,6 +980,17 @@ impl Canvas {
                 Action::Delete => self.delete_selection(book, page),
             }
         }
+        self.settle_tool();
+    }
+
+    /// Let go of what is selected when a drawing tool is picked up. Otherwise
+    /// it would stay outlined, and choosing a colour to draw with would change
+    /// it too.
+    fn settle_tool(&mut self) {
+        if self.tool != self.last_tool && !matches!(self.tool, Tool::Select | Tool::Pan) {
+            self.selection.clear();
+        }
+        self.last_tool = self.tool;
     }
 
     /// Draw the page and handle all interaction with it.
@@ -995,6 +1011,7 @@ impl Canvas {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
         self.last_rect = rect;
+        self.settle_tool();
 
         if self.cache_page != page {
             self.selection.clear();
@@ -1183,8 +1200,12 @@ impl Canvas {
         if resp.secondary_clicked() {
             if let Some(at) = resp.interact_pointer_pos().map(|s| view.w(s)) {
                 match self.hit_test(at, tol) {
-                    Some(id) if !self.selection.contains(&id) => self.selection = vec![id],
-                    Some(_) => {}
+                    Some(id) => {
+                        if !self.selection.contains(&id) {
+                            self.selection = vec![id];
+                        }
+                        self.tool = Tool::Select;
+                    }
                     None => self.selection.clear(),
                 }
             }
