@@ -1274,7 +1274,9 @@ impl Canvas {
         at: Pos2,
     ) -> anyhow::Result<()> {
         let img = image::load_from_memory(&bytes)?;
-        self.insert_picture(book, page, img, Some(bytes), at)
+        // Files of kinds that cannot be shown everywhere, such as BMP, become PNG.
+        let file = crate::render::mime(&bytes).is_some().then_some(bytes);
+        self.insert_picture(book, page, img, file, at)
     }
 
     /// `file` is the picture as it was stored, if it was.
