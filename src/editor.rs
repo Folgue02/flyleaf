@@ -252,6 +252,12 @@ impl Editor {
                         }
                         lines.push(tf("{name} joined", &[("name", &name)]));
                     }
+                    NetEvent::Refused { version } => {
+                        self.notice = Some(tf(
+                            "Someone with Flyleaf {theirs} could not join. Everyone needs your version, {mine}.",
+                            &[("theirs", &version), ("mine", &crate::net::VERSION)],
+                        ));
+                    }
                     NetEvent::Msg(Msg::Ended) => {
                         if !session.is_host {
                             self.session_over = Some(t("The host ended the session.").to_owned());
