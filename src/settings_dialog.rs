@@ -5,7 +5,7 @@ use egui::{Color32, Context, RichText, ScrollArea, Slider, TextEdit, Ui, vec2};
 use egui_phosphor::regular as icons;
 
 use crate::assistants::{self, Status};
-use crate::keys::{self, Action, Keymap, Layout};
+use crate::keys::{self, Action, Group, Keymap, Layout};
 use crate::settings::{Look, Settings, ThemeChoice, books_dir};
 use crate::theme::{self, Avatars};
 
@@ -82,6 +82,42 @@ fn heading(ui: &mut Ui, text: &str) {
 
 fn hint(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).weak());
+}
+
+/// An action with its icon and name, and its key at the right.
+fn keybind_row(ui: &mut Ui, width: f32, action: Action, key: Option<&str>, waiting: bool) -> egui::Response {
+    let p = theme::pal(ui);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 28.0), egui::Sense::click_and_drag());
+    let spoken = format!("{}, {}", action.name(), key.unwrap_or("no key"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
+    let hot = response.hovered() || response.has_focus();
+    let (fill, line) = if waiting {
+        (p.sel_bg, egui::Stroke::new(1.5, p.accent))
+    } else if hot {
+        (p.hover_bg, egui::Stroke::new(1.0, p.border))
+    } else {
+        (p.panel, egui::Stroke::new(1.0, p.border_soft))
+    };
+    ui.painter().rect(rect, 5, fill, line, egui::StrokeKind::Inside);
+
+    // The key, drawn as a key cap; just a dash when there is none.
+    let label = if waiting { "…" } else { key.unwrap_or("–") };
+    let color = if key.is_some() || waiting { p.text } else { p.text_weak };
+    let text = ui.painter().layout_no_wrap(label.to_owned(), theme::font(12.0), color);
+    let size = vec2((text.size().x + 12.0).max(22.0), 20.0);
+    let cap = egui::Rect::from_min_size(egui::pos2(rect.right() - size.x - 4.0, rect.top() + 4.0), size);
+    if key.is_some() || waiting {
+        let line = egui::Stroke::new(1.0, p.border);
+        ui.painter().rect(cap, 4, p.input_bg, line, egui::StrokeKind::Inside);
+    }
+    ui.painter().galley(cap.center() - text.size() / 2.0, text, color);
+
+    let y = rect.center().y;
+    let painter = ui.painter().with_clip_rect(rect.with_max_x(cap.left() - 4.0).intersect(ui.clip_rect()));
+    let left = egui::Align2::LEFT_CENTER;
+    painter.text(egui::pos2(rect.left() + 8.0, y), left, action.icon(), theme::font(15.0), p.text);
+    painter.text(egui::pos2(rect.left() + 31.0, y), left, action.name(), theme::font(12.5), p.text);
+    response.on_hover_cursor(egui::CursorIcon::Grab)
 }
 
 /// Show a folder in the system's file manager.
@@ -444,28 +480,32 @@ impl SettingsDialog {
         }
         ui.add_space(4.0);
 
-        // Every tool, including those without a key yet.
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
-            for action in Action::all() {
-                let key = self.draft.keymap.key_of(action).map(|key| layout.label(key));
-                let mut text = format!("{}  {}", action.icon(), action.name());
-                if let Some(key) = &key {
-                    text += &format!("  [{key}]");
-                }
-                let chip = egui::Button::new(RichText::new(text).size(11.5))
-                    .selected(self.capturing == Some(action))
-                    .sense(egui::Sense::click_and_drag());
-                let resp = ui.add(chip).on_hover_cursor(egui::CursorIcon::Grab);
-                if resp.drag_started() {
-                    self.dragging = Some(action);
-                    self.capturing = None;
-                } else if resp.clicked() {
-                    self.capturing = Some(action);
-                }
+        // Every tool, including those without a key yet, in two columns when
+        // there is room.
+        let columns = if ui.available_width() >= 400.0 { 2 } else { 1 };
+        let width = (ui.available_width() - 14.0 - 8.0 * (columns - 1) as f32) / columns as f32;
+        for group in Group::ALL {
+            ui.add_space(6.0);
+            heading(ui, group.name());
+            let actions: Vec<Action> = Action::all().filter(|a| a.group() == group).collect();
+            for row in actions.chunks(columns) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for action in row {
+                        let key = self.draft.keymap.key_of(*action).map(|key| layout.label(key));
+                        let waiting = self.capturing == Some(*action);
+                        let resp = keybind_row(ui, width, *action, key.as_deref(), waiting);
+                        if resp.drag_started() {
+                            self.dragging = Some(*action);
+                            self.capturing = None;
+                        } else if resp.clicked() {
+                            self.capturing = Some(*action);
+                        }
+                    }
+                });
             }
-        });
-        ui.add_space(4.0);
+        }
+        ui.add_space(8.0);
         if theme::button(ui, "Restore default keybinds").clicked() {
             self.draft.keymap = Keymap::default();
             self.capturing = None;
