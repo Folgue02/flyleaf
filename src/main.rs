@@ -15,6 +15,7 @@
 //! - `library`  folders for the books on this computer
 //! - `keys`     tool shortcuts and keyboard layouts
 //! - `net`      peer-to-peer sessions over iroh
+//! - `picker`   file pickers that do not hold up the window
 //! - `theme`    the Windows 7 flavoured light/dark skin and custom widgets
 //! - `settings` user preferences and data locations
 //! - `settings_dialog` the Settings window
@@ -35,6 +36,7 @@ mod keys;
 mod library;
 mod mcp;
 mod net;
+mod picker;
 mod render;
 mod settings;
 mod settings_dialog;

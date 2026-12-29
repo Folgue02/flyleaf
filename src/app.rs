@@ -13,6 +13,7 @@ use crate::book::{self, Book, BookInfo};
 use crate::connections::Connections;
 use crate::editor::Editor;
 use crate::net::{ChatLine, Msg, NetEvent, Session};
+use crate::picker::Picker;
 use crate::i18n::{t, tf};
 use crate::keys::LayoutWatcher;
 use crate::library::{Folder, Item, Library};
@@ -111,6 +112,8 @@ pub struct App {
     early_updates: Vec<Vec<u8>>,
     avatars: Avatars,
     layout_watcher: LayoutWatcher,
+    /// Chooses the icon of the book with this id.
+    icon_picker: Picker<(String, anyhow::Result<Vec<u8>>)>,
 }
 
 impl App {
@@ -140,6 +143,7 @@ impl App {
             early_updates: Vec::new(),
             avatars: Avatars::default(),
             layout_watcher: LayoutWatcher::default(),
+            icon_picker: Picker::default(),
         }
     }
 
@@ -403,11 +407,9 @@ impl App {
                     action: ConfirmAction::DeleteBook(id),
                 });
             }
-            Some(CardAction::ChooseIcon(id)) => match theme::pick_square_picture() {
-                Some(Ok(png)) => self.set_book_icon(&id, png),
-                Some(Err(e)) => self.message(t("That picture could not be used"), e.to_string()),
-                None => {}
-            },
+            Some(CardAction::ChooseIcon(id)) => {
+                self.icon_picker.open_picture(ui.ctx(), move |file| (id, theme::square_picture(&file)));
+            }
             Some(CardAction::RemoveIcon(id)) => self.set_book_icon(&id, Vec::new()),
             Some(CardAction::OpenFolder(id)) => self.folder = id,
             Some(CardAction::RenameFolder(id, name)) => {
@@ -801,35 +803,32 @@ impl App {
                                 .chars()
                                 .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
                                 .collect();
-                            let picked = rfd::FileDialog::new()
-                                .set_file_name(format!("{}.md", name.trim()))
-                                .add_filter("Markdown", &["md"])
-                                .save_file();
-                            if let Some(path) = picked {
-                                editor.notice = Some(match std::fs::write(&path, text.as_bytes()) {
+                            let text = text.clone();
+                            let name = format!("{}.md", name.trim());
+                            editor.export_picker.save(ctx, &name, ("Markdown", "md"), move |path| {
+                                match std::fs::write(&path, text.as_bytes()) {
                                     Ok(()) => tf("Saved to {path}", &[("path", &path.display())]),
                                     Err(e) => tf("Could not save the file: {e}", &[("e", &e)]),
-                                });
-                                close = true;
-                            }
+                                }
+                            });
                         }
                         Some(2) => match editor.page.clone() {
                             None => editor.notice = Some(t("Open a page to save its picture.").to_owned()),
-                            Some(page) => {
-                                let picked = rfd::FileDialog::new()
-                                    .set_file_name("page.png")
-                                    .add_filter(t("Picture"), &["png"])
-                                    .save_file();
-                                if let Some(path) = picked {
-                                    let result = crate::render::png(&editor.book, &page)
-                                        .and_then(|png| Ok(std::fs::write(&path, png)?));
-                                    editor.notice = Some(match result {
-                                        Ok(()) => tf("Picture saved to {path}", &[("path", &path.display())]),
-                                        Err(e) => tf("Could not save the picture: {e}", &[("e", &e)]),
+                            Some(page) => match crate::render::png(&editor.book, &page) {
+                                Ok(png) => {
+                                    let kind = (t("Picture"), "png");
+                                    editor.export_picker.save(ctx, "page.png", kind, move |path| {
+                                        match std::fs::write(&path, png) {
+                                            Ok(()) => tf("Picture saved to {path}", &[("path", &path.display())]),
+                                            Err(e) => tf("Could not save the picture: {e}", &[("e", &e)]),
+                                        }
                                     });
+                                }
+                                Err(e) => {
+                                    editor.notice = Some(tf("Could not save the picture: {e}", &[("e", &e)]));
                                     close = true;
                                 }
-                            }
+                            },
                         },
                         Some(_) => close = true,
                         None => close |= x,
@@ -1244,10 +1243,26 @@ impl eframe::App for App {
             }
             close = out.close;
         } else {
+            // Only here, so that it never changes a book that is open.
+            match self.icon_picker.take() {
+                Some((id, Ok(png))) => self.set_book_icon(&id, png),
+                Some((_, Err(e))) => self.message(t("That picture could not be used"), e.to_string()),
+                None => {}
+            }
             self.library_ui(ui);
         }
         if close {
             self.close_editor();
+        }
+
+        // An export was saved from a file picker.
+        if let Some(editor) = &mut self.editor
+            && let Some(notice) = editor.export_picker.take()
+        {
+            editor.notice = Some(notice);
+            if matches!(self.dialog, Some(Dialog::Export { .. })) {
+                self.dialog = None;
+            }
         }
 
         self.show_dialog(&ctx);
