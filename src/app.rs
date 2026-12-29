@@ -776,7 +776,7 @@ impl App {
                 None => close = true,
                 Some(editor) => {
                     let versions = editor.book.versions();
-                    let (cmd, x) = theme::dialog(ctx, "dlg-versions", t("Versions"), 500.0, |ui| {
+                    let (cmd, x) = theme::dialog(ctx, "dlg-versions", t("Versions"), 600.0, |ui| {
                         let p = pal(ui);
                         let mut cmd = None;
                         ui.label(
@@ -787,15 +787,17 @@ impl App {
                             .size(12.0)
                             .color(p.text_weak),
                         );
-                        ui.horizontal(|ui| {
+                        let row = vec2(ui.available_width(), 26.0);
+                        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                            let save = format!("{} {}", icons::FLOPPY_DISK, t("Save version"));
+                            if theme::button(ui, &save).clicked() {
+                                cmd = Some(VersionCmd::Save);
+                            }
                             ui.add(
                                 TextEdit::singleline(name)
                                     .hint_text(t("Name for the current state"))
-                                    .desired_width(330.0),
+                                    .desired_width(f32::INFINITY),
                             );
-                            if theme::button(ui, t("Save version")).clicked() {
-                                cmd = Some(VersionCmd::Save);
-                            }
                         });
                         ui.separator();
                         ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(
@@ -807,29 +809,35 @@ impl App {
                                     );
                                 }
                                 for v in &versions {
-                                    ui.horizontal(|ui| {
+                                    // The buttons first, so that a long name is cut
+                                    // short instead of running into them.
+                                    let row = vec2(ui.available_width(), 40.0);
+                                    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                                        let delete = format!("{} {}", icons::TRASH, t("Delete"));
+                                        if theme::bar_button(ui, &delete).clicked() {
+                                            cmd = Some(VersionCmd::Delete(v.id.clone()));
+                                        }
+                                        let copy = format!("{} {}", icons::COPY, t("Open as copy"));
+                                        if theme::bar_button(ui, &copy)
+                                            .on_hover_text(t("Save this version as a separate book"))
+                                            .clicked()
+                                        {
+                                            cmd = Some(VersionCmd::Fork(v.id.clone()));
+                                        }
+                                        let restore =
+                                            format!("{} {}", icons::CLOCK_COUNTER_CLOCKWISE, t("Restore"));
+                                        if theme::bar_button(ui, &restore).clicked() {
+                                            cmd = Some(VersionCmd::Restore(v.id.clone(), v.name.clone()));
+                                        }
+                                        ui.add_space(6.0);
                                         ui.vertical(|ui| {
-                                            ui.label(RichText::new(v.name.as_str()).strong());
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.add_space(2.0);
+                                            let title = RichText::new(v.name.as_str()).strong();
+                                            ui.add(egui::Label::new(title).truncate());
                                             let who = format!("{} - {}", v.author, book::ago(v.ts));
-                                            ui.label(RichText::new(who).size(11.5).color(p.text_weak));
-                                        });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.small_button(t("Delete")).clicked() {
-                                                cmd = Some(VersionCmd::Delete(v.id.clone()));
-                                            }
-                                            if ui
-                                                .small_button(t("Open as copy"))
-                                                .on_hover_text(t("Save this version as a separate book"))
-                                                .clicked()
-                                            {
-                                                cmd = Some(VersionCmd::Fork(v.id.clone()));
-                                            }
-                                            if ui.small_button(t("Restore")).clicked() {
-                                                cmd = Some(VersionCmd::Restore(
-                                                    v.id.clone(),
-                                                    v.name.clone(),
-                                                ));
-                                            }
+                                            let who = RichText::new(who).size(11.5).color(p.text_weak);
+                                            ui.add(egui::Label::new(who).truncate());
                                         });
                                     });
                                     ui.separator();
