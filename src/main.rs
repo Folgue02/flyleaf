@@ -36,7 +36,6 @@ mod sound;
 mod theme;
 
 fn main() -> eframe::Result {
-    settings::adopt_old_data();
     // Started by an AI assistant rather than by the user: serve it and exit,
     // without opening a window.
     if std::env::args().nth(1).as_deref() == Some("mcp") {

@@ -28,6 +28,17 @@ impl Action {
             .chain(Tool::WIDGETS.into_iter().map(Action::Tool))
     }
 
+    /// The heading this action is listed under in the settings.
+    pub fn group(self) -> Group {
+        match self {
+            Action::Delete | Action::Tool(Tool::Select | Tool::Pan) => Group::Moving,
+            Action::Tool(Tool::Pen | Tool::Eraser) => Group::Drawing,
+            Action::Tool(Tool::Rect | Tool::Ellipse | Tool::Diamond | Tool::Line | Tool::Arrow) => Group::Shapes,
+            Action::Tool(Tool::Text | Tool::Note) => Group::Writing,
+            Action::Tool(_) => Group::Widgets,
+        }
+    }
+
     /// Stable name used in the settings file.
     fn id(self) -> String {
         match self {
@@ -49,6 +60,30 @@ impl Action {
         match self {
             Action::Tool(tool) => tool.icon(),
             Action::Delete => icons::TRASH,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Group {
+    Moving,
+    Drawing,
+    Shapes,
+    Writing,
+    Widgets,
+}
+
+impl Group {
+    pub const ALL: [Group; 5] =
+        [Group::Moving, Group::Drawing, Group::Shapes, Group::Writing, Group::Widgets];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Group::Moving => "Moving and selecting",
+            Group::Drawing => "Drawing",
+            Group::Shapes => "Shapes and lines",
+            Group::Writing => "Writing",
+            Group::Widgets => "Interface widgets",
         }
     }
 }

@@ -118,32 +118,6 @@ fn project_dirs() -> Option<directories::ProjectDirs> {
     directories::ProjectDirs::from("dev", "flyleaf", "Flyleaf")
 }
 
-/// The app used to be called Quire. Bring books and settings over from there,
-/// once: nothing is touched when there is already something under this name.
-pub fn adopt_old_data() {
-    let (Some(old), Some(new)) =
-        (directories::ProjectDirs::from("dev", "quire", "Quire"), project_dirs())
-    else {
-        return;
-    };
-    for (from, to) in [(old.data_dir(), new.data_dir()), (old.config_dir(), new.config_dir())] {
-        if from.is_dir() && !to.exists() {
-            if let Some(parent) = to.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = std::fs::rename(from, to);
-        }
-    }
-    // Book files were named after the app as well.
-    for entry in std::fs::read_dir(new.data_dir().join("books")).into_iter().flatten().flatten() {
-        let path = entry.path();
-        let renamed = path.with_extension("flyleaf");
-        if path.extension().is_some_and(|e| e == "quire") && !renamed.exists() {
-            let _ = std::fs::rename(&path, renamed);
-        }
-    }
-}
-
 /// Where books live. Created on demand.
 pub fn books_dir() -> PathBuf {
     let dir = project_dirs()
