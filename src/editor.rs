@@ -1156,21 +1156,34 @@ impl Editor {
             });
 
         // Going to a page brings its own comments back into the panel.
-        if matches!(action, Some(OutlineAction::Select(_) | OutlineAction::AddPage(_) | OutlineAction::AddChapter(_))) {
+        if matches!(action, Some(OutlineAction::Select(_))) {
             self.comment_section = None;
         }
         match action {
             Some(OutlineAction::AddChapter(parent)) => {
                 let n = outline.iter().filter(|c| c.parent == parent).count() + 1;
-                let word = if parent.is_empty() { t("Section") } else { t("Subsection") };
-                self.collapsed.remove(&parent);
-                let chapter = self.book.add_chapter(&format!("{word} {n}"), &parent);
-                self.page = Some(self.book.add_page(&chapter, t("Page 1")));
+                let (title, word) = if parent.is_empty() {
+                    (t("New section"), t("Section"))
+                } else {
+                    (t("New subsection"), t("Subsection"))
+                };
+                out.dialog = Some(Dialog::Prompt {
+                    title: title.to_owned(),
+                    label: t("Name").to_owned(),
+                    text: format!("{word} {n}"),
+                    action: PromptAction::NewChapter(parent),
+                    focus: true,
+                });
             }
             Some(OutlineAction::AddPage(chapter)) => {
                 let n = outline.iter().find(|c| c.id == chapter).map_or(0, |c| c.pages.len());
-                self.page = Some(self.book.add_page(&chapter, &tf("Page {n}", &[("n", &(n + 1))])));
-                self.collapsed.remove(&chapter);
+                out.dialog = Some(Dialog::Prompt {
+                    title: t("New page").to_owned(),
+                    label: t("Title").to_owned(),
+                    text: tf("Page {n}", &[("n", &(n + 1))]),
+                    action: PromptAction::NewPage(chapter),
+                    focus: true,
+                });
             }
             Some(OutlineAction::Select(page)) => self.page = Some(page),
             Some(OutlineAction::MovePage(page, delta)) => self.book.move_page(&page, delta),
@@ -1182,6 +1195,26 @@ impl Editor {
             }
             None => {}
         }
+    }
+
+    /// Add a section, with a first page to write on, and go to it.
+    pub fn new_chapter(&mut self, parent: &str, title: &str) {
+        self.collapsed.remove(parent);
+        let chapter = self.book.add_chapter(title, parent);
+        self.page = Some(self.book.add_page(&chapter, t("Page 1")));
+        self.comment_section = None;
+    }
+
+    /// Add a page to a section and go to it.
+    pub fn new_page(&mut self, chapter: &str, title: &str) {
+        // Somebody else may have deleted the section in the meantime.
+        if !self.book.outline().iter().any(|c| c.id == chapter) {
+            self.notice = Some(t("That section no longer exists.").to_owned());
+            return;
+        }
+        self.collapsed.remove(chapter);
+        self.page = Some(self.book.add_page(chapter, title));
+        self.comment_section = None;
     }
 
     /// The comments button at the right of an outline row: the number of open

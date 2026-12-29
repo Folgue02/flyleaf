@@ -27,6 +27,10 @@ pub enum PromptAction {
     RenameOpenBook,
     RenameChapter(String),
     RenamePage(String),
+    /// Inside the given section, or at the top.
+    NewChapter(String),
+    /// In the given section.
+    NewPage(String),
 }
 
 pub enum ConfirmAction {
@@ -474,6 +478,16 @@ impl App {
                     editor.book.rename_page(id, text);
                 }
             }
+            PromptAction::NewChapter(parent) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.new_chapter(parent, text);
+                }
+            }
+            PromptAction::NewPage(chapter) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.new_page(chapter, text);
+                }
+            }
         }
     }
 
@@ -540,6 +554,12 @@ impl App {
                     if *focus {
                         field.request_focus();
                         *focus = false;
+                        // Select what is there, so typing replaces it.
+                        use egui::text::{CCursor, CCursorRange};
+                        let mut state = TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+                        let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), field.id);
                     }
                     let enter = field.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
                     let clicked = theme::dialog_buttons(ui, &["OK", "Cancel"]);
