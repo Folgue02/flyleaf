@@ -448,6 +448,9 @@ impl Editor {
                     &cursors,
                     &drafts,
                 );
+                if let Some(e) = self.canvas.paste_error.take() {
+                    self.notice = Some(tf("Could not insert that picture: {e}", &[("e", &e)]));
+                }
             }
             None => {
                 let p = pal(ui);
