@@ -234,6 +234,12 @@ impl App {
                 theme::title_band(ui);
                 ui.horizontal_centered(|ui| {
                     ui.add_space(16.0);
+                    let logo = include_bytes!("../packaging/icons/flyleaf-64.png");
+                    if let Some(logo) = self.avatars.get(ui.ctx(), logo) {
+                        let (spot, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
+                        egui::Image::from_texture(&logo).paint_at(ui, spot);
+                        ui.add_space(4.0);
+                    }
                     ui.label(RichText::new("Flyleaf").size(22.0).strong().color(p.title_text));
                     ui.add_space(4.0);
                     ui.label(
