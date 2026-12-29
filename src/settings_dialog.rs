@@ -5,6 +5,7 @@ use egui::{Color32, Context, RichText, ScrollArea, Slider, TextEdit, Ui, vec2};
 use egui_phosphor::regular as icons;
 
 use crate::connections::Connections;
+use crate::picker::Picker;
 use crate::i18n::{Language, t, tf};
 use crate::keys::{self, Action, Group, Keymap, Layout};
 use crate::settings::{Look, Settings, ThemeChoice, books_dir};
@@ -62,6 +63,7 @@ pub struct SettingsDialog {
     /// The "you have unsaved changes" question is showing.
     asking: bool,
     picture_error: Option<String>,
+    picture: Picker<anyhow::Result<Vec<u8>>>,
     /// The action waiting for a key to be pressed.
     capturing: Option<Action>,
     /// The action being dragged onto a key.
@@ -140,6 +142,7 @@ impl SettingsDialog {
             section: Section::Profile,
             asking: false,
             picture_error: None,
+            picture: Picker::default(),
             capturing: None,
             dragging: None,
             connections: Connections::new(),
@@ -153,7 +156,19 @@ impl SettingsDialog {
         self.applied = true;
     }
 
+    /// Use the profile picture that was chosen, if there is one by now.
+    pub fn take_picture(&mut self) {
+        let Some(made) = self.picture.take() else { return };
+        self.picture_error = None;
+        self.applied = false;
+        match made {
+            Ok(png) => self.draft.avatar = png,
+            Err(e) => self.picture_error = Some(tf("That picture could not be used: {e}", &[("e", &e)])),
+        }
+    }
+
     pub fn show(&mut self, ctx: &Context, current: &Settings, avatars: &mut Avatars) -> Outcome {
+        self.take_picture();
         let changed = self.draft != *current;
         // Read before drawing, so the key press that raises the question
         // cannot also dismiss it.
@@ -275,19 +290,7 @@ impl SettingsDialog {
         ui.horizontal(|ui| {
             theme::avatar(ui, 48.0, &draft.name, draft.color32(), picture.as_ref(), t("Your picture"));
             if theme::button(ui, t("Choose…")).clicked() {
-                let picked = rfd::FileDialog::new()
-                    .add_filter(t("Pictures"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-                    .pick_file();
-                if let Some(path) = picked {
-                    let made = std::fs::read(&path)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|bytes| theme::make_avatar(&bytes));
-                    self.picture_error = None;
-                    match made {
-                        Ok(png) => draft.avatar = png,
-                        Err(e) => self.picture_error = Some(tf("That picture could not be used: {e}", &[("e", &e)])),
-                    }
-                }
+                self.picture.open_picture(ui.ctx(), |file| theme::square_picture(&file));
             }
             if !draft.avatar.is_empty() && theme::button(ui, t("Remove")).clicked() {
                 draft.avatar.clear();

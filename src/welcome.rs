@@ -41,6 +41,7 @@ impl Welcome {
     /// Returns the settings once the user is done. `current` holds what may
     /// change outside of this window.
     pub fn show(&mut self, ctx: &Context, current: &Settings, avatars: &mut Avatars) -> Option<Settings> {
+        self.pages.take_picture();
         let draft = &mut self.pages.draft;
         draft.scale = current.scale;
         draft.seen_layout = current.seen_layout;

@@ -840,13 +840,9 @@ impl Avatars {
     }
 }
 
-/// Ask for a picture file and turn it into a small square PNG. `None` when
-/// the user cancels.
-pub fn pick_square_picture() -> Option<anyhow::Result<Vec<u8>>> {
-    let path = rfd::FileDialog::new()
-        .add_filter(t("Pictures"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-        .pick_file()?;
-    Some(std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| make_avatar(&bytes)))
+/// A picture file as a small square PNG.
+pub fn square_picture(file: &std::path::Path) -> anyhow::Result<Vec<u8>> {
+    make_avatar(&std::fs::read(file)?)
 }
 
 /// A book's icon, or a plain book symbol when it has none.

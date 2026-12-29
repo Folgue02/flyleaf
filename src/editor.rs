@@ -16,6 +16,7 @@ use crate::book::{Book, Chapter, Comment, Element, ElementWire, Kind, ago, branc
 use crate::canvas::{Canvas, RemoteCursor, ShownStyle, Style, Tool, adapt, fill_ink, widget_preview};
 use crate::i18n::{t, tf};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
+use crate::picker::Picker;
 use crate::settings::Settings;
 use crate::settings_dialog::SettingsDialog;
 use crate::theme::{self, Avatars, pal};
@@ -120,6 +121,10 @@ pub struct Editor {
     palette_drag: Option<Tool>,
     last_inbox: Instant,
     mixing: Option<Mixing>,
+    icon_picker: Picker<anyhow::Result<Vec<u8>>>,
+    image_picker: Picker<std::io::Result<Vec<u8>>>,
+    /// Saves an export; gives the notice to show afterwards.
+    pub export_picker: Picker<String>,
 }
 
 impl Drop for Editor {
@@ -161,6 +166,9 @@ impl Editor {
             palette_drag: None,
             last_inbox: Instant::now() - Duration::from_secs(60),
             mixing: None,
+            icon_picker: Picker::default(),
+            image_picker: Picker::default(),
+            export_picker: Picker::default(),
         }
     }
 
@@ -366,6 +374,7 @@ impl Editor {
                 outline.iter().flat_map(|c| c.pages.iter()).next().map(|p| p.id.clone());
         }
 
+        self.take_pictures();
         if self.comments_rev != self.book.rev {
             self.comments = self.book.comments();
             self.comments_rev = self.book.rev;
@@ -650,12 +659,12 @@ impl Editor {
                     theme::paint_book_icon(ui, spot, picture.as_ref(), p.title_text);
                     let resp = resp.on_hover_text(t("Choose an icon for this book"));
                     if resp.clicked() {
-                        self.pick_icon();
+                        self.icon_picker.open_picture(ui.ctx(), |file| theme::square_picture(&file));
                     }
                     resp.context_menu(|ui| {
                         if ui.button(t("Choose icon…")).clicked() {
                             ui.close();
-                            self.pick_icon();
+                            self.icon_picker.open_picture(ui.ctx(), |file| theme::square_picture(&file));
                         }
                         if !icon.is_empty() && ui.button(t("Remove icon")).clicked() {
                             ui.close();
@@ -951,7 +960,7 @@ impl Editor {
                         out.settings_changed = true;
                     }
                     if picture.clicked() {
-                        self.pick_image();
+                        self.image_picker.open_picture(ui.ctx(), std::fs::read);
                     }
 
                     theme::bar_separator(ui);
@@ -995,21 +1004,18 @@ impl Editor {
         );
     }
 
-    fn pick_icon(&mut self) {
-        match theme::pick_square_picture() {
+    /// Use the pictures that were chosen in a file picker.
+    fn take_pictures(&mut self) {
+        match self.icon_picker.take() {
             Some(Ok(png)) => self.book.set_icon(png),
             Some(Err(e)) => self.notice = Some(tf("That picture could not be used: {e}", &[("e", &e)])),
             None => {}
         }
-    }
-
-    fn pick_image(&mut self) {
+        // Onto the page shown now, which may be another one than when the
+        // picker was opened. Without any page the picture waits for one.
         let Some(page) = self.page.clone() else { return };
-        let picked = rfd::FileDialog::new()
-            .add_filter(t("Pictures"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-            .pick_file();
-        let Some(path) = picked else { return };
-        let result = std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| {
+        let Some(file) = self.image_picker.take() else { return };
+        let result = file.map_err(anyhow::Error::from).and_then(|bytes| {
             let at = self.canvas.view_center();
             self.canvas.insert_image(&mut self.book, &page, bytes, at)
         });
