@@ -730,11 +730,8 @@ impl Editor {
                             .on_hover_text(t("Let Claude look at this book, and ask it about it"))
                             .clicked()
                         {
-                            out.dialog = Some(Dialog::Claude {
-                                status: crate::assistants::status(),
-                                outcome: None,
-                                copied: false,
-                            });
+                            let connections = crate::connections::Connections::new();
+                            out.dialog = Some(Dialog::Claude(Box::new(connections)));
                         }
                         if theme::bar_button(ui, &format!("{} {}", icons::DOWNLOAD_SIMPLE, t("Save as…")))
                             .on_hover_text(t("Save as text or as a picture"))

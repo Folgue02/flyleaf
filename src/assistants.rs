@@ -5,7 +5,8 @@
 //! this same program as `flyleaf mcp`; "disconnecting" removes that entry again.
 //! Nothing else is installed and nothing runs unless the assistant starts it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
@@ -17,7 +18,7 @@ const ENTRY: &str = "flyleaf";
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum Status {
-    /// Claude Desktop's settings folder does not exist on this computer.
+    /// The app was not found on this computer.
     NotInstalled,
     Disconnected,
     Connected,
@@ -67,46 +68,145 @@ fn write(map: Map<String, Value>) -> Result<()> {
     Ok(())
 }
 
-pub fn status() -> Status {
-    if !claude_dir().is_some_and(|dir| dir.is_dir()) {
-        return Status::NotInstalled;
+/// The Claude apps Flyleaf can be connected to.
+#[derive(Clone, Copy, PartialEq)]
+pub enum App {
+    Desktop,
+    /// Claude in a terminal. It looks after its own settings, so changes go
+    /// through its own command.
+    Code,
+}
+
+impl App {
+    pub const ALL: [App; 2] = [App::Desktop, App::Code];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            App::Desktop => "Claude Desktop",
+            App::Code => "Claude Code",
+        }
     }
-    let Ok(map) = read() else { return Status::Disconnected };
-    let command = map
-        .get("mcpServers")
-        .and_then(|servers| servers.get(ENTRY))
-        .and_then(|entry| entry.get("command"))
-        .and_then(Value::as_str);
-    match (command, this_program()) {
-        (None, _) => Status::Disconnected,
-        (Some(command), Ok(exe)) if command == exe => Status::Connected,
-        (Some(_), _) => Status::Stale,
+
+    pub fn status(self) -> Status {
+        let map = match self {
+            App::Desktop if !claude_dir().is_some_and(|dir| dir.is_dir()) => return Status::NotInstalled,
+            App::Desktop => read().unwrap_or_default(),
+            App::Code if claude_code().is_none() => return Status::NotInstalled,
+            App::Code => claude_code_settings(),
+        };
+        let command = map
+            .get("mcpServers")
+            .and_then(|servers| servers.get(ENTRY))
+            .and_then(|entry| entry.get("command"))
+            .and_then(Value::as_str);
+        match (command, this_program()) {
+            (None, _) => Status::Disconnected,
+            (Some(command), Ok(exe)) if command == exe => Status::Connected,
+            (Some(_), _) => Status::Stale,
+        }
+    }
+
+    /// Add Flyleaf's entry, or point it at this copy of Flyleaf.
+    pub fn connect(self) -> Result<()> {
+        let exe = this_program()?;
+        match self {
+            App::Desktop => {
+                let mut map = read()?;
+                let servers = map.entry("mcpServers").or_insert_with(|| json!({}));
+                let Value::Object(servers) = servers else {
+                    bail!(t("Claude's settings file is not in the expected format, so it was left untouched"));
+                };
+                servers.insert(ENTRY.to_owned(), json!({ "command": exe, "args": ["mcp"] }));
+                write(map)
+            }
+            App::Code => {
+                // It refuses to replace an entry that is already there.
+                if self.status() != Status::Disconnected {
+                    self.disconnect()?;
+                }
+                run_claude_code(&["mcp", "add", "--scope", "user", ENTRY, "--", &exe, "mcp"], None)
+            }
+        }
+    }
+
+    /// Remove Flyleaf's entry; everything else is kept.
+    pub fn disconnect(self) -> Result<()> {
+        match self {
+            App::Desktop => {
+                let mut map = read()?;
+                if let Some(Value::Object(servers)) = map.get_mut("mcpServers") {
+                    servers.remove(ENTRY);
+                }
+                write(map)
+            }
+            App::Code => {
+                let settings = claude_code_settings();
+                let listed = |place: &Value| place.get("mcpServers").is_some_and(|s| s.get(ENTRY).is_some());
+                // The command that earlier versions gave out to paste only
+                // connected the folder it was used in.
+                if let Some(Value::Object(projects)) = settings.get("projects") {
+                    for (folder, _) in projects.iter().filter(|(_, project)| listed(project)) {
+                        let folder = Path::new(folder);
+                        if folder.is_dir() {
+                            run_claude_code(&["mcp", "remove", "--scope", "local", ENTRY], Some(folder))?;
+                        }
+                    }
+                }
+                if settings.get("mcpServers").is_some_and(|s| s.get(ENTRY).is_some()) {
+                    run_claude_code(&["mcp", "remove", "--scope", "user", ENTRY], None)?;
+                }
+                Ok(())
+            }
+        }
     }
 }
 
-/// Add (or refresh) Flyleaf's entry in Claude Desktop's settings.
-pub fn connect() -> Result<()> {
-    let exe = this_program()?;
-    let mut map = read()?;
-    let servers = map.entry("mcpServers").or_insert_with(|| json!({}));
-    let Value::Object(servers) = servers else {
-        bail!(t("Claude's settings file is not in the expected format, so it was left untouched"));
-    };
-    servers.insert(ENTRY.to_owned(), json!({ "command": exe, "args": ["mcp"] }));
-    write(map)
-}
-
-/// Remove Flyleaf's entry; everything else in the file is kept.
-pub fn disconnect() -> Result<()> {
-    let mut map = read()?;
-    if let Some(Value::Object(servers)) = map.get_mut("mcpServers") {
-        servers.remove(ENTRY);
+/// Where Claude Code is. Apps started from a menu often do not get the search
+/// path of a terminal, so the usual places are tried as well.
+fn claude_code() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) { &["claude.exe", "claude.cmd"] } else { &["claude"] };
+    let mut folders: Vec<PathBuf> =
+        std::env::var_os("PATH").map(|path| std::env::split_paths(&path).collect()).unwrap_or_default();
+    if let Some(dirs) = directories::BaseDirs::new() {
+        let home = dirs.home_dir();
+        folders.extend([home.join(".local/bin"), home.join(".claude/local"), home.join(".npm-global/bin")]);
+        if cfg!(windows) {
+            folders.push(dirs.config_dir().join("npm"));
+        }
     }
-    write(map)
+    folders.extend(["/usr/local/bin", "/opt/homebrew/bin"].map(PathBuf::from));
+    folders.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name))).find(|file| file.is_file())
 }
 
-/// The command that connects Claude Code, for people who use it.
-pub fn claude_code_command() -> String {
-    let exe = this_program().unwrap_or_else(|_| "flyleaf".to_owned());
-    format!("claude mcp add {ENTRY} -- \"{exe}\" mcp")
+/// Claude Code's own settings, only ever read here.
+fn claude_code_settings() -> Map<String, Value> {
+    let folder = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .map(PathBuf::from)
+        .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_owned()));
+    folder
+        .and_then(|dir| std::fs::read(dir.join(".claude.json")).ok())
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn run_claude_code(args: &[&str], folder: Option<&Path>) -> Result<()> {
+    let program = claude_code().ok_or_else(|| anyhow!(t("Claude Code was not found on this computer")))?;
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null());
+    if let Some(folder) = folder {
+        command.current_dir(folder);
+    }
+    #[cfg(windows)]
+    {
+        // Without a console window flashing up.
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let output = command.output().context(t("Claude Code could not be started"))?;
+    if !output.status.success() {
+        let said = if output.stderr.is_empty() { &output.stdout } else { &output.stderr };
+        let said: String = String::from_utf8_lossy(said).trim().chars().take(300).collect();
+        bail!("{said}");
+    }
+    Ok(())
 }

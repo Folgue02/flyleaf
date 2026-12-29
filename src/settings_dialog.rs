@@ -4,7 +4,7 @@
 use egui::{Color32, Context, RichText, ScrollArea, Slider, TextEdit, Ui, vec2};
 use egui_phosphor::regular as icons;
 
-use crate::assistants::{self, Status};
+use crate::connections::Connections;
 use crate::i18n::{Language, t, tf};
 use crate::keys::{self, Action, Group, Keymap, Layout};
 use crate::settings::{Look, Settings, ThemeChoice, books_dir};
@@ -62,17 +62,14 @@ pub struct SettingsDialog {
     /// The "you have unsaved changes" question is showing.
     asking: bool,
     picture_error: Option<String>,
-    copied: bool,
     /// The action waiting for a key to be pressed.
     capturing: Option<Action>,
     /// The action being dragged onto a key.
     dragging: Option<Action>,
-    ai: Status,
-    ai_wanted: bool,
-    /// Point Claude at this copy of Flyleaf again.
-    ai_refresh: bool,
-    /// What the last Apply did, shown until something changes again.
-    applied: Option<String>,
+    /// Takes effect at once, unlike the rest.
+    connections: Connections,
+    /// The last Apply is still the latest thing that happened.
+    applied: bool,
     /// The app's icon, loaded the first time About is shown.
     logo: Option<egui::TextureHandle>,
 }
@@ -138,54 +135,26 @@ fn open_folder(path: &std::path::Path) {
 
 impl SettingsDialog {
     pub fn new(current: &Settings) -> Self {
-        let ai = assistants::status();
         Self {
             draft: current.clone(),
             section: Section::Profile,
             asking: false,
             picture_error: None,
-            copied: false,
             capturing: None,
             dragging: None,
-            ai,
-            ai_wanted: matches!(ai, Status::Connected | Status::Stale),
-            ai_refresh: false,
-            applied: None,
+            connections: Connections::new(),
+            applied: false,
             logo: None,
         }
     }
 
     /// The draft has just been applied: carry on from here.
-    pub fn after_apply(&mut self, assistant: Option<String>) {
-        self.ai = assistants::status();
-        self.ai_wanted = matches!(self.ai, Status::Connected | Status::Stale);
-        self.ai_refresh = false;
-        self.applied = Some(assistant.unwrap_or_else(|| t("Changes applied.").to_owned()));
-    }
-
-    fn ai_changed(&self) -> bool {
-        let connected = matches!(self.ai, Status::Connected | Status::Stale);
-        self.ai_wanted != connected || (self.ai_wanted && self.ai_refresh)
-    }
-
-    /// Carry out the assistant part of the draft. Returns what to tell the
-    /// user, if anything changed.
-    pub fn apply_assistant(&self) -> Option<String> {
-        if !self.ai_changed() {
-            return None;
-        }
-        let result = if self.ai_wanted { assistants::connect() } else { assistants::disconnect() };
-        Some(match result {
-            Ok(()) if self.ai_wanted => {
-                t("Claude is connected. Restart Claude, then ask it about your Flyleaf books.").to_owned()
-            }
-            Ok(()) => t("Claude is disconnected. Restart Claude to finish.").to_owned(),
-            Err(e) => tf("Your other settings were saved, but Claude's connection could not be changed: {e}", &[("e", &e)]),
-        })
+    pub fn after_apply(&mut self) {
+        self.applied = true;
     }
 
     pub fn show(&mut self, ctx: &Context, current: &Settings, avatars: &mut Avatars) -> Outcome {
-        let changed = self.draft != *current || self.ai_changed();
+        let changed = self.draft != *current;
         // Read before drawing, so the key press that raises the question
         // cannot also dismiss it.
         let was_asking = self.asking;
@@ -235,10 +204,10 @@ impl SettingsDialog {
                     }
                 });
             if changed {
-                self.applied = None;
+                self.applied = false;
                 hint(ui, t("You have unsaved changes."));
             } else {
-                hint(ui, self.applied.as_deref().unwrap_or(" "));
+                hint(ui, if self.applied { t("Changes applied.") } else { " " });
             }
             theme::dialog_buttons(ui, &["Save", "Apply", "Cancel"])
         });
@@ -266,12 +235,12 @@ impl SettingsDialog {
             return Outcome::Save;
         }
         if clicked == Some(1) {
-            let changed = self.draft != *current || self.ai_changed();
+            let changed = self.draft != *current;
             return if changed { Outcome::Apply } else { Outcome::Open };
         }
         if clicked.is_some() || x {
             // Compare again: this frame may have made the first change.
-            if self.draft != *current || self.ai_changed() {
+            if self.draft != *current {
                 self.asking = true;
                 ctx.request_repaint();
                 return Outcome::Open;
@@ -574,32 +543,15 @@ impl SettingsDialog {
     }
 
     fn assistant(&mut self, ui: &mut Ui) {
-        heading(ui, "Claude");
-        let found = self.ai != Status::NotInstalled;
-        ui.add_enabled_ui(found, |ui| {
-            theme::checkbox(ui, &mut self.ai_wanted, t("Let Claude see my books"));
-        });
-        match self.ai {
-            Status::NotInstalled => hint(ui, t("Claude Desktop was not found on this computer.")),
-            Status::Stale if self.ai_wanted => {
-                hint(ui, t("Flyleaf has moved since you connected Claude, so it needs connecting again."));
-                theme::checkbox(ui, &mut self.ai_refresh, t("Connect again"));
-            }
-            _ => {}
-        }
+        heading(ui, t("Let Claude see my books"));
         hint(
             ui,
             t("Claude can look at the pages of all your books and leave comments. It cannot change \
-             your pages. Pages it looks at are sent to Claude. Untick this to remove the \
+             your pages. Pages it looks at are sent to Claude. Disconnecting removes the \
              connection completely."),
         );
-        ui.add_space(8.0);
-        heading(ui, "Claude Code");
-        if theme::button(ui, t("Copy setup command")).clicked() {
-            ui.ctx().copy_text(assistants::claude_code_command());
-            self.copied = true;
-        }
-        hint(ui, if self.copied { t("Copied. Paste it into a terminal and press Enter.") } else { t("For people who use Claude in a terminal.") });
+        ui.add_space(4.0);
+        self.connections.show(ui);
     }
 
     fn files(&mut self, ui: &mut Ui) {
