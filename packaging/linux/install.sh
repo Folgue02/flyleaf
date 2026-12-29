@@ -42,6 +42,8 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$prefix" ] || { echo "The prefix must not be empty." >&2; exit 2; }
+# The menu entry needs the full path.
+case "$prefix" in /*) ;; *) prefix="$(pwd)/$prefix" ;; esac
 dest="${DESTDIR:-}$prefix"
 bin="$dest/bin"
 apps="$dest/share/applications"
@@ -85,6 +87,12 @@ fi
 
 install -Dm755 "$program" "$bin/flyleaf"
 install -Dm644 "$root/packaging/linux/flyleaf.desktop" "$apps/flyleaf.desktop"
+# With the full path: desktops often do not search ~/.local/bin, even when
+# terminals do.
+exec_path=$(printf '%s' "$prefix/bin/flyleaf" | sed 's/["`$]/\\\\&/g; s/%/%%/g')
+case "$exec_path" in *[!A-Za-z0-9/._+-]*) exec_path="\"$exec_path\"" ;; esac
+EXEC_PATH="$exec_path" awk '/^Exec=/ { print "Exec=" ENVIRON["EXEC_PATH"]; next } { print }' \
+    "$root/packaging/linux/flyleaf.desktop" > "$apps/flyleaf.desktop"
 install -Dm644 "$root/packaging/icons/flyleaf.svg" "$icons/scalable/apps/flyleaf.svg"
 install -Dm644 "$root/LICENSE" "$dest/share/licenses/flyleaf/LICENSE"
 install -Dm644 "$root/assets/fonts/patrick-hand/OFL.txt" "$dest/share/licenses/flyleaf/PatrickHand-OFL.txt"
