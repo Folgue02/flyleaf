@@ -1331,9 +1331,8 @@ impl Canvas {
         match &self.drag {
             Drag::Draw(points) => {
                 let pts: Vec<Pos2> = points.iter().map(|w| view.s(*w)).collect();
-                let pts = smooth(&pts);
                 let color = adapt(self.stroke, p.dark);
-                painter.add(Shape::line(pts, Stroke::new((self.width * view.zoom).max(0.5), color)));
+                paint_pencil(&painter, &pts, (self.width * view.zoom).max(0.5), color);
             }
             Drag::Shape { start, cur } => {
                 if let Some(kind) = self.tool.kind() {
@@ -1678,9 +1677,7 @@ fn paint_element(
         }
         Kind::Stroke => {
             let pts: Vec<Pos2> = stroke_points(el).into_iter().map(|w| view.s(w)).collect();
-            if pts.len() >= 2 {
-                painter.add(Shape::line(smooth(&pts), line));
-            }
+            paint_pencil(painter, &pts, line.width, line.color);
         }
         Kind::Text => {
             if !text.is_empty() && size >= 3.0 {
@@ -1921,6 +1918,108 @@ fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
         }
     }
     out
+}
+
+/// A freehand line as points with half the line's width at each: it starts
+/// thin, swells to `width` and thins out again, like a pencil touching down
+/// and lifting off.
+pub fn pencil(pts: &[Pos2], width: f32) -> Vec<(Pos2, f32)> {
+    const TIP: f32 = 0.22;
+    let mut path = smooth(pts);
+    path.dedup_by(|a, b| a.distance(*b) < 0.05);
+    let total: f32 = path.windows(2).map(|w| w[0].distance(w[1])).sum();
+    // Short strokes keep some full-width line in the middle.
+    let taper = (width * 6.0).min(total * 0.35);
+    let half_at = |along: f32| {
+        let from_end = along.min(total - along).max(0.0);
+        let t = if taper > 0.0 { (from_end / taper).min(1.0) } else { 1.0 };
+        width / 2.0 * (TIP + (1.0 - TIP) * (t * std::f32::consts::FRAC_PI_2).sin())
+    };
+    let Some(first) = path.first() else { return Vec::new() };
+    let mut out = vec![(*first, half_at(0.0))];
+    let mut along = 0.0;
+    for w in path.windows(2) {
+        let length = w[0].distance(w[1]);
+        // Finer steps where the width changes.
+        let changing = along < taper || along + length > total - taper;
+        let steps = if changing { (length / (taper / 12.0).max(1.0)).ceil().clamp(1.0, 48.0) } else { 1.0 };
+        for i in 1..=steps as usize {
+            let t = i as f32 / steps;
+            out.push((w[0].lerp(w[1], t), half_at(along + length * t)));
+        }
+        along += length;
+    }
+    out
+}
+
+/// Paint a freehand line with soft, tapered ends.
+fn paint_pencil(painter: &Painter, pts: &[Pos2], width: f32, color: Color32) {
+    let line = pencil(pts, width);
+    let (Some(first), Some(last)) = (line.first(), line.last()) else { return };
+    if line.len() < 2 {
+        painter.circle_filled(first.0, width / 2.0, color);
+        return;
+    }
+    // One strip per run without sharp turns; a dot rounds off each turn.
+    let mut dots = vec![*first, *last];
+    let mut mesh = egui::Mesh::default();
+    let feather = 0.5 / painter.ctx().pixels_per_point();
+    let direction = |i: usize| (line[i + 1].0 - line[i].0).normalized();
+    for i in 0..line.len() {
+        let (at, half) = line[i];
+        let before = (i > 0).then(|| direction(i - 1));
+        let after = (i + 1 < line.len()).then(|| direction(i));
+        match (before, after) {
+            (Some(a), Some(b)) if a.dot(b) < 0.3 => {
+                pencil_rib(&mut mesh, at, a.rot90(), half, feather, color, true);
+                pencil_rib(&mut mesh, at, b.rot90(), half, feather, color, false);
+                dots.push((at, half));
+            }
+            (Some(a), Some(b)) => {
+                let middle = (a + b).normalized();
+                // Keep the full width through a bend.
+                let side = middle.rot90() / middle.dot(a).max(0.7);
+                pencil_rib(&mut mesh, at, side, half, feather, color, true);
+            }
+            (Some(a), None) => pencil_rib(&mut mesh, at, a.rot90(), half, feather, color, true),
+            (None, Some(b)) => pencil_rib(&mut mesh, at, b.rot90(), half, feather, color, false),
+            (None, None) => {}
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+    for (at, half) in dots {
+        painter.circle_filled(at, half, color);
+    }
+}
+
+/// One cross-section of a pencil line: solid inside, fading out over the last
+/// pixel on both sides. `joined` connects it to the one before.
+fn pencil_rib(
+    mesh: &mut egui::Mesh,
+    at: Pos2,
+    side: Vec2,
+    half: f32,
+    feather: f32,
+    color: Color32,
+    joined: bool,
+) {
+    // A line thinner than a pixel is a fainter line instead.
+    let solid = color.gamma_multiply((half / feather).min(1.0));
+    let inner = (half - feather).max(0.0);
+    let outer = inner + feather * 2.0;
+    let first = mesh.vertices.len() as u32;
+    for (reach, color) in
+        [(-outer, Color32::TRANSPARENT), (-inner, solid), (inner, solid), (outer, Color32::TRANSPARENT)]
+    {
+        mesh.colored_vertex(at + side * reach, color);
+    }
+    if joined && first >= 4 {
+        for k in 0..3 {
+            let (a, b) = (first - 4 + k, first + k);
+            mesh.add_triangle(a, a + 1, b);
+            mesh.add_triangle(a + 1, b, b + 1);
+        }
+    }
 }
 
 impl Canvas {
