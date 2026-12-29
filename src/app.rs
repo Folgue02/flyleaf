@@ -62,12 +62,8 @@ pub enum Dialog {
     Share { password: String },
     Join { code: String, password: String, error: Option<String> },
     Versions { name: String },
-    /// `scope`: 0 page, 1 section, 2 book. `built` is the scope `text` was
-    /// made for.
     /// Connect Claude, or a question to take to it.
     Claude(Box<Connections>),
-    /// Save as text or as a picture.
-    Export { scope: usize, built: Option<usize>, text: String },
     Message { title: String, text: String },
 }
 
@@ -742,100 +738,6 @@ impl App {
                 }
             },
 
-            Dialog::Export { scope, built, text } => match &mut self.editor {
-                None => close = true,
-                Some(editor) => {
-                    let outline = editor.book.outline();
-                    let section = editor.page.as_ref().and_then(|id| {
-                        outline.iter().find(|c| c.pages.iter().any(|pg| &pg.id == id)).map(|c| c.id.clone())
-                    });
-                    if editor.page.is_none() || section.is_none() {
-                        *scope = 2;
-                    }
-                    if *built != Some(*scope) {
-                        let what = match (*scope, editor.page.clone(), section.clone()) {
-                            (0, Some(page), _) => crate::export::Scope::Page(page),
-                            (1, _, Some(section)) => crate::export::Scope::Section(section),
-                            _ => crate::export::Scope::Book,
-                        };
-                        *text = crate::export::markdown(&editor.book, &what);
-                        *built = Some(*scope);
-                    }
-                    let has_page = section.is_some();
-                    let (clicked, x) = theme::dialog(ctx, "dlg-export", t("Save as text or picture"), 560.0, |ui| {
-                        ui.label(
-                            t("A Markdown description of the content, with its comments, that you \
-                             can paste into an AI assistant or keep as notes."),
-                        );
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.add_enabled_ui(has_page, |ui| {
-                                theme::radio(ui, scope, 0, t("This page"));
-                                theme::radio(ui, scope, 1, t("This section"));
-                            });
-                            theme::radio(ui, scope, 2, t("Whole book"));
-                        });
-                        ui.add_space(4.0);
-                        egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
-                            let mut shown = text.as_str();
-                            ui.add(
-                                TextEdit::multiline(&mut shown)
-                                    .font(egui::TextStyle::Monospace)
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
-                        ui.label(
-                            RichText::new(tf("{n} characters. Freehand drawing and pictures are only summarized.", &[("n", &text.chars().count())]))
-                            .small(),
-                        );
-                        theme::dialog_buttons(ui, &["Copy to clipboard", "Save to file…", "Save picture…", "Close"])
-                    });
-                    match clicked {
-                        Some(0) => {
-                            ctx.copy_text(text.clone());
-                            editor.notice = Some(t("The text was copied to the clipboard.").to_owned());
-                            close = true;
-                        }
-                        Some(1) => {
-                            let name: String = editor
-                                .book
-                                .title()
-                                .chars()
-                                .map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' })
-                                .collect();
-                            let text = text.clone();
-                            let name = format!("{}.md", name.trim());
-                            editor.export_picker.save(ctx, &name, ("Markdown", "md"), move |path| {
-                                match std::fs::write(&path, text.as_bytes()) {
-                                    Ok(()) => tf("Saved to {path}", &[("path", &path.display())]),
-                                    Err(e) => tf("Could not save the file: {e}", &[("e", &e)]),
-                                }
-                            });
-                        }
-                        Some(2) => match editor.page.clone() {
-                            None => editor.notice = Some(t("Open a page to save its picture.").to_owned()),
-                            Some(page) => match crate::render::png(&editor.book, &page) {
-                                Ok(png) => {
-                                    let kind = (t("Picture"), "png");
-                                    editor.export_picker.save(ctx, "page.png", kind, move |path| {
-                                        match std::fs::write(&path, png) {
-                                            Ok(()) => tf("Picture saved to {path}", &[("path", &path.display())]),
-                                            Err(e) => tf("Could not save the picture: {e}", &[("e", &e)]),
-                                        }
-                                    });
-                                }
-                                Err(e) => {
-                                    editor.notice = Some(tf("Could not save the picture: {e}", &[("e", &e)]));
-                                    close = true;
-                                }
-                            },
-                        },
-                        Some(_) => close = true,
-                        None => close |= x,
-                    }
-                }
-            },
-
             Dialog::Versions { name } => match &mut self.editor {
                 None => close = true,
                 Some(editor) => {
@@ -1253,16 +1155,6 @@ impl eframe::App for App {
         }
         if close {
             self.close_editor();
-        }
-
-        // An export was saved from a file picker.
-        if let Some(editor) = &mut self.editor
-            && let Some(notice) = editor.export_picker.take()
-        {
-            editor.notice = Some(notice);
-            if matches!(self.dialog, Some(Dialog::Export { .. })) {
-                self.dialog = None;
-            }
         }
 
         self.show_dialog(&ctx);

@@ -34,19 +34,6 @@ impl<T: Send + 'static> Picker<T> {
         });
     }
 
-    /// Ask where to save a file.
-    pub fn save(
-        &mut self,
-        ctx: &Context,
-        name: &str,
-        kind: (&str, &str),
-        job: impl FnOnce(PathBuf) -> T + Send + 'static,
-    ) {
-        self.start(ctx, job, || {
-            AsyncFileDialog::new().set_file_name(name).add_filter(kind.0, &[kind.1]).save_file()
-        });
-    }
-
     fn start<F>(&mut self, ctx: &Context, job: impl FnOnce(PathBuf) -> T + Send + 'static, dialog: impl FnOnce() -> F)
     where
         F: Future<Output = Option<FileHandle>> + Send + 'static,
