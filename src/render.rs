@@ -1,5 +1,5 @@
 //! Draws a page to a picture without a window: the page is written as SVG and
-//! rasterized. Used to show pages to AI assistants and to export pictures.
+//! rasterized. Used to show pages to AI assistants.
 //! Always uses the light theme, since the result is read on its own.
 
 use std::fmt::Write as _;

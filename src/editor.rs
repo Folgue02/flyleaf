@@ -123,8 +123,6 @@ pub struct Editor {
     mixing: Option<Mixing>,
     icon_picker: Picker<anyhow::Result<Vec<u8>>>,
     image_picker: Picker<std::io::Result<Vec<u8>>>,
-    /// Saves an export; gives the notice to show afterwards.
-    pub export_picker: Picker<String>,
 }
 
 impl Drop for Editor {
@@ -168,7 +166,6 @@ impl Editor {
             mixing: None,
             icon_picker: Picker::default(),
             image_picker: Picker::default(),
-            export_picker: Picker::default(),
         }
     }
 
@@ -744,12 +741,6 @@ impl Editor {
                         {
                             let connections = crate::connections::Connections::new();
                             out.dialog = Some(Dialog::Claude(Box::new(connections)));
-                        }
-                        if theme::bar_button(ui, &format!("{} {}", icons::DOWNLOAD_SIMPLE, t("Save as…")))
-                            .on_hover_text(t("Save as text or as a picture"))
-                            .clicked()
-                        {
-                            out.dialog = Some(Dialog::Export { scope: 0, built: None, text: String::new() });
                         }
                         if theme::bar_button(ui, &format!("{} {}", icons::CLOCK_COUNTER_CLOCKWISE, t("Versions")))
                             .on_hover_text(t("Save and restore versions of this book"))

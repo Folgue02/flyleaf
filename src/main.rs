@@ -9,7 +9,7 @@
 //! - `mcp`      `flyleaf mcp`: lets AI assistants read books
 //! - `assistants` connecting Claude's apps, and disconnecting them
 //! - `connections` the buttons for that
-//! - `export`   Markdown export of pages, sections and books
+//! - `export`   pages, sections and books described in Markdown, for `mcp`
 //! - `app`      screen routing (library / editor) and dialogs
 //! - `i18n`     the languages of the interface
 //! - `library`  folders for the books on this computer
