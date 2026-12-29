@@ -1,0 +1,108 @@
+# Builds the installers for Windows, macOS and Linux.
+#
+#   pushing release/* or hotfix/*  builds them as a trial, to download from the run
+#   pushing a tag such as v0.1.0   builds them and publishes a GitHub release
+#   "Run workflow" on GitHub       builds them as a trial, from any branch
+name: Release
+
+on:
+  push:
+    branches: ["release/**", "hotfix/**"]
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: The tag must match the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml says $version."
+            exit 1
+          fi
+
+  build:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: windows
+            os: windows-latest
+            result: packaging/windows/out/*.exe
+          - name: macos
+            os: macos-latest
+            result: packaging/macos/out/*.dmg
+          - name: linux
+            os: ubuntu-24.04
+            result: packaging/linux/out/*.tar.gz
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+
+      - name: Build the Windows installer
+        if: matrix.name == 'windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { throw "Could not install Inno Setup" }
+          }
+          ./packaging/windows/build-installer.ps1
+
+      - name: Build the macOS disk image
+        if: matrix.name == 'macos'
+        run: packaging/macos/build-dmg.sh --universal
+
+      - name: Build the Linux archive
+        if: matrix.name == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            pkg-config libasound2-dev libwayland-dev libxkbcommon-dev
+          packaging/linux/build-tarball.sh
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.name }}
+          path: ${{ matrix.result }}
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: files
+          merge-multiple: true
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd files
+          sha256sum -- * > SHA256SUMS.txt
+          set -- --verify-tag --generate-notes --title "Flyleaf ${GITHUB_REF_NAME#v}"
+          case "$GITHUB_REF_NAME" in *-*) set -- "$@" --prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" ./* "$@"

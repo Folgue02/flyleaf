@@ -1,0 +1,1546 @@
+//! The editor screen: one open book, its outline, the page canvas, chat and
+//! the live session (if the book is being shared).
+
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
+
+use egui::{
+    Align, CentralPanel, Color32, Frame, Key, Label, Layout, Margin, Panel, Pos2,
+    RichText, ScrollArea, Sense, Shape, Stroke, TextEdit, Ui, vec2,
+};
+
+use crate::app::{ConfirmAction, Dialog, PromptAction};
+use egui_phosphor::regular as icons;
+
+use crate::book::{Book, Chapter, Comment, Element, ElementWire, Kind, ago, branch, now_ms};
+use crate::canvas::{Canvas, RemoteCursor, Tool, adapt, widget_preview};
+use crate::net::{ChatLine, Msg, NetEvent, Session};
+use crate::settings::Settings;
+use crate::settings_dialog::SettingsDialog;
+use crate::theme::{self, Avatars, pal};
+
+const STROKES: [u32; 6] = [0x1E1E1E, 0xE03131, 0x2F9E44, 0x1971C2, 0xF08C00, 0x9C36B5];
+const FILLS: [u32; 5] = [0xFFC9C9, 0xB2F2BB, 0xA5D8FF, 0xFFEC99, 0xE9ECEF];
+const WIDTHS: [f32; 3] = [1.5, 3.0, 6.0];
+
+fn hex(c: u32) -> Color32 {
+    Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+}
+
+fn rgb3(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+#[derive(Default)]
+pub struct EditorOut {
+    /// Go back to the library.
+    pub close: bool,
+    pub dialog: Option<Dialog>,
+    pub settings_changed: bool,
+}
+
+/// What the panel on the right shows.
+#[derive(Clone, Copy, PartialEq)]
+enum SideTab {
+    Chat,
+    Comments,
+}
+
+enum CommentAction {
+    Resolve(String, bool),
+    Delete(String),
+}
+
+enum OutlineAction {
+    /// Inside the given section, or at the top.
+    AddChapter(String),
+    MoveChapter(String, i32),
+    MoveChapterInto(String, String),
+    MovePageTo(String, String),
+    AddPage(String),
+    Select(String),
+    MovePage(String, i32),
+}
+
+pub struct Editor {
+    pub book: Book,
+    pub page: Option<String>,
+    pub canvas: Canvas,
+    pub session: Option<Session>,
+    pub chat: Vec<ChatLine>,
+    /// One-line message shown in the status bar.
+    pub notice: Option<String>,
+    /// Set when a session we joined as a guest is over; the app then shows
+    /// why and goes back to the library.
+    pub session_over: Option<String>,
+    chat_input: String,
+    unread: usize,
+    collapsed: HashSet<String>,
+    last_save: Instant,
+    last_presence: Instant,
+    sent_cursor: Option<Pos2>,
+    avatars: Avatars,
+    /// Where each remote cursor is drawn; eased towards its real position.
+    shown_cursors: HashMap<u64, Pos2>,
+    /// Fingerprint of the profile last announced to the session.
+    profile_sig: Option<blake3::Hash>,
+    sent_draft: Vec<Element>,
+    last_draft: Instant,
+    side_tab: SideTab,
+    comment_input: String,
+    /// Section whose comments are shown; `None` shows the current page's.
+    comment_section: Option<String>,
+    /// Set from the outline to bring the comments forward.
+    open_comments: bool,
+    /// Comments of the whole book, re-read when the book changes.
+    comments: Vec<Comment>,
+    comments_rev: u64,
+    /// A widget being dragged out of the palette.
+    palette_drag: Option<Tool>,
+    last_inbox: Instant,
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        if self.book.dirty {
+            let _ = self.book.save();
+        }
+    }
+}
+
+impl Editor {
+    pub fn new(book: Book, session: Option<Session>, chat: Vec<ChatLine>) -> Self {
+        let page = book.outline().iter().flat_map(|c| c.pages.iter()).next().map(|p| p.id.clone());
+        Self {
+            book,
+            page,
+            canvas: Canvas::default(),
+            session,
+            chat,
+            notice: None,
+            session_over: None,
+            chat_input: String::new(),
+            unread: 0,
+            collapsed: HashSet::new(),
+            last_save: Instant::now(),
+            last_presence: Instant::now(),
+            sent_cursor: None,
+            avatars: Avatars::default(),
+            shown_cursors: HashMap::new(),
+            profile_sig: None,
+            sent_draft: Vec::new(),
+            last_draft: Instant::now(),
+            side_tab: SideTab::Chat,
+            comment_input: String::new(),
+            comment_section: None,
+            open_comments: false,
+            comments: Vec::new(),
+            comments_rev: 0,
+            palette_drag: None,
+            last_inbox: Instant::now() - Duration::from_secs(60),
+        }
+    }
+
+    fn system_line(&mut self, text: String) {
+        self.chat.push(ChatLine { name: String::new(), color: [0; 3], text, ts: now_ms() });
+    }
+
+    /// Housekeeping that runs every frame: autosave and network traffic.
+    /// Called from `App::logic`, so it also runs while the window is hidden
+    /// or minimized: a host keeps serving its guests either way.
+    pub fn pump(&mut self, ctx: &egui::Context, settings: &Settings) {
+        // Comments left by an AI assistant wait in a queue beside the book.
+        if self.last_inbox.elapsed() > Duration::from_secs(2) {
+            self.last_inbox = Instant::now();
+            for update in self.book.absorb_inbox() {
+                if let Some(session) = &self.session {
+                    session.broadcast(Msg::Update(update));
+                }
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        if self.book.dirty {
+            if self.last_save.elapsed() > Duration::from_secs(2) {
+                if let Err(e) = self.book.save() {
+                    self.notice = Some(format!("Could not save: {e}"));
+                }
+                self.last_save = Instant::now();
+            } else {
+                ctx.request_repaint_after(Duration::from_secs(2));
+            }
+        }
+
+        let updates = self.book.take_outbox();
+        let mut ended = None;
+        let mut lines = Vec::new();
+        if let Some(session) = &mut self.session {
+            for update in updates {
+                session.broadcast(Msg::Update(update));
+            }
+            for event in session.poll() {
+                match event {
+                    NetEvent::Msg(Msg::Update(bytes)) => {
+                        if let Err(e) = self.book.import(&bytes) {
+                            self.notice = Some(format!("Could not merge a change: {e}"));
+                        }
+                    }
+                    NetEvent::Msg(Msg::Snapshot { book, chat }) => {
+                        let _ = self.book.import(&book);
+                        if self.chat.is_empty() {
+                            self.chat = chat;
+                        }
+                    }
+                    NetEvent::Msg(Msg::Chat(line)) => {
+                        self.chat.push(line);
+                        let focused = ctx.input(|i| i.viewport().focused) == Some(true);
+                        if !focused && settings.message_sound {
+                            crate::sound::bubble(settings.sound_volume);
+                        }
+                        if !settings.chat_open || self.side_tab != SideTab::Chat {
+                            self.unread += 1;
+                        }
+                    }
+                    NetEvent::PeerJoined { peer, name, .. } => {
+                        let snapshot =
+                            Msg::Snapshot { book: self.book.snapshot(), chat: self.chat.clone() };
+                        session.send_to(peer, snapshot);
+                        // Tell the newcomer who everybody is.
+                        session.send_to(
+                            peer,
+                            Msg::Profile {
+                                peer: session.my_id,
+                                name: settings.name.clone(),
+                                color: settings.color,
+                                avatar: settings.avatar.clone(),
+                            },
+                        );
+                        for (id, other) in &session.peers {
+                            if *id != peer {
+                                session.send_to(
+                                    peer,
+                                    Msg::Profile {
+                                        peer: *id,
+                                        name: other.name.clone(),
+                                        color: other.color,
+                                        avatar: other.avatar.clone(),
+                                    },
+                                );
+                            }
+                        }
+                        lines.push(format!("{name} joined"));
+                    }
+                    NetEvent::Msg(Msg::Ended) => {
+                        if !session.is_host {
+                            self.session_over = Some("The host ended the session.".to_owned());
+                        }
+                    }
+                    NetEvent::Failed(e) => {
+                        if session.is_host {
+                            ended = Some(e);
+                        } else if self.session_over.is_none() {
+                            self.session_over = Some(e);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Importing never produces outgoing updates, but taking the
+            // snapshot above may have flushed a pending local edit.
+            for update in self.book.take_outbox() {
+                session.broadcast(Msg::Update(update));
+            }
+            // Announce ourselves once, and again whenever name, colour or
+            // picture change in Settings.
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(settings.name.as_bytes());
+            hasher.update(&settings.color);
+            hasher.update(&settings.avatar);
+            let sig = hasher.finalize();
+            if self.profile_sig != Some(sig) {
+                session.broadcast(Msg::Profile {
+                    peer: session.my_id,
+                    name: settings.name.clone(),
+                    color: settings.color,
+                    avatar: settings.avatar.clone(),
+                });
+                self.profile_sig = Some(sig);
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
+        }
+        for line in lines {
+            self.system_line(line);
+        }
+        if let Some(reason) = ended {
+            self.session = None;
+            self.profile_sig = None;
+            self.system_line(format!("Session ended: {reason}"));
+            self.notice = Some(format!("Session ended: {reason}"));
+        }
+    }
+
+    fn send_presence(&mut self, ctx: &egui::Context, settings: &Settings, cursor: Option<Pos2>) {
+        let Some(session) = &self.session else { return };
+        // Unfinished strokes and drags, so others see them as they happen.
+        let draft = self.canvas.draft();
+        if draft != self.sent_draft {
+            if self.last_draft.elapsed() > Duration::from_millis(40) {
+                session.broadcast(Msg::Draft {
+                    peer: session.my_id,
+                    page: self.page.clone().unwrap_or_default(),
+                    els: draft.iter().map(ElementWire::from).collect(),
+                });
+                self.sent_draft = draft;
+                self.last_draft = Instant::now();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(40));
+            }
+        }
+        let since = self.last_presence.elapsed();
+        let moved = cursor != self.sent_cursor;
+        if (moved && since > Duration::from_millis(60)) || since > Duration::from_secs(2) {
+            let at = cursor.or(self.sent_cursor).unwrap_or(Pos2::ZERO);
+            session.broadcast(Msg::Presence {
+                peer: session.my_id,
+                name: settings.name.clone(),
+                color: settings.color,
+                page: self.page.clone().unwrap_or_default(),
+                x: at.x,
+                y: at.y,
+                visible: cursor.is_some(),
+            });
+            self.sent_cursor = cursor;
+            self.last_presence = Instant::now();
+        }
+    }
+
+    pub fn start_sharing(&mut self, ctx: &egui::Context, password: String) {
+        self.session = Some(Session::host(ctx, password));
+        self.profile_sig = None;
+        self.system_line("You started sharing this book".to_owned());
+    }
+
+    pub fn stop_sharing(&mut self) {
+        if self.session.take().is_some() {
+            self.system_line("Session closed".to_owned());
+        }
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui, settings: &mut Settings) -> EditorOut {
+        let mut out = EditorOut::default();
+        let ctx = ui.ctx().clone();
+
+        // Keep the selected page valid: it may have been deleted remotely.
+        let outline = self.book.outline();
+        let exists = |id: &String| outline.iter().any(|c| c.pages.iter().any(|p| &p.id == id));
+        if !self.page.as_ref().is_some_and(exists) {
+            self.page =
+                outline.iter().flat_map(|c| c.pages.iter()).next().map(|p| p.id.clone());
+        }
+
+        if self.comments_rev != self.book.rev {
+            self.comments = self.book.comments();
+            self.comments_rev = self.book.rev;
+        }
+
+        self.title_bar(ui, settings, &mut out);
+        self.tool_bar(ui, settings, &mut out);
+        self.status_bar(ui);
+        self.outline_panel(ui, &outline, &mut out);
+        if settings.show_widgets {
+            self.palette_panel(ui, settings, &mut out);
+        }
+        if std::mem::take(&mut self.open_comments) {
+            self.side_tab = SideTab::Comments;
+            if !settings.chat_open {
+                settings.chat_open = true;
+                out.settings_changed = true;
+            }
+        }
+        // Chat needs somebody to talk to; comments belong to the book.
+        if settings.chat_open && (self.session.is_some() || self.side_tab == SideTab::Comments) {
+            if self.side_tab == SideTab::Chat {
+                self.unread = 0;
+            }
+            self.chat_panel(ui, settings, &mut out);
+        }
+
+        let mut cursor = None;
+        CentralPanel::no_frame().show(ui, |ui| match self.page.clone() {
+            Some(page) => {
+                // Remote cursors glide to their latest reported position
+                // instead of jumping between network updates.
+                let dt = ui.ctx().input(|i| i.stable_dt).min(0.1);
+                let ease = 1.0 - (-dt * 16.0).exp();
+                let mut cursors = Vec::new();
+                let mut drafts = Vec::new();
+                let mut moving = false;
+                if let Some(session) = &self.session {
+                    self.shown_cursors.retain(|id, _| session.peers.contains_key(id));
+                    for (id, peer) in &session.peers {
+                        if peer.draft_page == page && settings.show_drafts {
+                            drafts.extend(peer.draft.iter().filter_map(|d| d.to_element()));
+                        }
+                        if !settings.show_cursors || !peer.visible || peer.page != page {
+                            self.shown_cursors.remove(id);
+                            continue;
+                        }
+                        let target = Pos2::new(peer.x, peer.y);
+                        let shown = self.shown_cursors.entry(*id).or_insert(target);
+                        let gap = target - *shown;
+                        if gap.length() * self.canvas.zoom > 0.5 {
+                            *shown += gap * ease;
+                            moving = true;
+                        } else {
+                            *shown = target;
+                        }
+                        cursors.push(RemoteCursor {
+                            name: peer.name.clone(),
+                            color: rgb3(peer.color),
+                            pos: *shown,
+                        });
+                    }
+                }
+                if moving {
+                    ui.ctx().request_repaint();
+                }
+                self.canvas.font = settings.text_size.clamp(10.0, 48.0);
+                if self.canvas.keymap != settings.keymap {
+                    self.canvas.keymap = settings.keymap.clone();
+                }
+                self.canvas.layout = settings.keyboard_layout();
+                self.canvas.wheel_zooms = settings.wheel_zooms;
+                self.canvas.double_click_text = settings.double_click_text;
+                cursor = self.canvas.show(
+                    ui,
+                    &mut self.book,
+                    &page,
+                    settings.show_grid,
+                    settings.show_minimap,
+                    &cursors,
+                    &drafts,
+                );
+            }
+            None => {
+                let p = pal(ui);
+                ui.painter().rect_filled(ui.max_rect(), 0, p.canvas);
+                ui.centered_and_justified(|ui| {
+                    ui.label(
+                        RichText::new("This book has no pages yet. Add one from the outline.")
+                            .color(p.text_weak),
+                    );
+                });
+            }
+        });
+        self.palette_dragging(&ctx);
+        self.send_presence(&ctx, settings, cursor);
+        out
+    }
+
+    /// Carry a widget from the palette to the page and drop it there.
+    fn palette_dragging(&mut self, ctx: &egui::Context) {
+        let Some(tool) = self.palette_drag else { return };
+        let (pos, down) = ctx.input(|i| (i.pointer.interact_pos(), i.pointer.primary_down()));
+        let Some(pos) = pos else {
+            self.palette_drag = None;
+            return;
+        };
+        if !down {
+            self.palette_drag = None;
+            if let Some(page) = self.page.clone() {
+                if !self.canvas.drop_widget(&mut self.book, &page, tool, pos) {
+                    // Let go somewhere else: keep it as the active tool instead.
+                    self.canvas.tool = tool;
+                }
+            }
+            return;
+        }
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("palette-ghost"));
+        let mut painter = ctx.layer_painter(layer);
+        painter.set_opacity(0.75);
+        let over_page = self.canvas.screen_rect().contains(pos);
+        let size = if over_page { self.canvas.drop_size(tool) } else { vec2(90.0, 44.0) };
+        let area = egui::Rect::from_center_size(pos, size);
+        widget_preview(&painter, area, tool, theme::pal_ctx(ctx));
+        ctx.set_cursor_icon(if over_page { egui::CursorIcon::Grabbing } else { egui::CursorIcon::NoDrop });
+        ctx.request_repaint();
+    }
+
+    // -------------------------------------------------------- widget palette
+
+    fn palette_panel(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
+        let p = pal(ui);
+        let frame = Frame::new().fill(p.panel);
+        Panel::left("ed-palette").exact_size(176.0).resizable(false).frame(frame).show(ui, |ui| {
+            Panel::top("palette-head")
+                .exact_size(26.0)
+                .frame(Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    theme::command_band(ui);
+                    ui.horizontal_centered(|ui| {
+                        ui.add_space(8.0);
+                        ui.label(RichText::new("Widgets").size(12.5).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            if ui.small_button("Hide").clicked() {
+                                settings.show_widgets = false;
+                                out.settings_changed = true;
+                            }
+                        });
+                    });
+                });
+
+            // Properties of the selected widget, pinned to the bottom.
+            let selected = self.canvas.selected_widget().cloned();
+            if let (Some(el), Some(page)) = (selected, self.page.clone()) {
+                Panel::bottom("palette-props")
+                    .frame(Frame::new().inner_margin(Margin::same(8)))
+                    .show(ui, |ui| {
+                        let mut edited = el.clone();
+                        ui.label(RichText::new(el.kind.label()).size(12.5).strong());
+                        ui.add_space(2.0);
+                        if el.kind.is_switch() {
+                            let mut on = edited.value >= 0.5;
+                            let label = match el.kind {
+                                Kind::UiToggle => "On",
+                                Kind::UiRadio => "Selected",
+                                _ => "Checked",
+                            };
+                            theme::checkbox(ui, &mut on, label);
+                            edited.value = if on { 1.0 } else { 0.0 };
+                        }
+                        if el.kind.is_level() {
+                            let mut percent = (edited.value * 100.0).round();
+                            ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"));
+                            edited.value = percent / 100.0;
+                        }
+                        if el.kind == Kind::UiTabs {
+                            let tabs: Vec<&str> =
+                                el.text.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+                            ui.label(RichText::new("Selected tab").size(11.5).color(p.text_weak));
+                            for (i, tab) in tabs.iter().enumerate() {
+                                if ui.radio(edited.value.round() as usize == i, *tab).clicked() {
+                                    edited.value = i as f32;
+                                }
+                            }
+                        }
+                        theme::checkbox(ui, &mut edited.disabled, "Disabled");
+                        if el.kind.has_text() {
+                            ui.add_space(2.0);
+                            let hint = if el.kind == Kind::UiTabs {
+                                "Double-click it to edit the tab names, separated by commas."
+                            } else if el.kind.is_container() {
+                                "Double-click its title to rename it."
+                            } else {
+                                "Double-click it on the page to edit its label."
+                            };
+                            ui.label(RichText::new(hint).size(11.0).color(p.text_weak));
+                        }
+                        if edited != el {
+                            self.canvas.update_element(&mut self.book, &page, &edited);
+                        }
+                    });
+            }
+
+            CentralPanel::default().frame(Frame::new().inner_margin(Margin::same(6))).show(ui, |ui| {
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                    let cell = vec2(((ui.available_width() - 4.0) / 2.0).floor(), 62.0);
+                    ui.horizontal_wrapped(|ui| {
+                        for tool in Tool::WIDGETS {
+                            let (rect, resp) = ui.allocate_exact_size(cell, Sense::click_and_drag());
+                            let active = self.canvas.tool == tool;
+                            if active {
+                                ui.painter().rect(
+                                    rect,
+                                    3,
+                                    p.sel_bg,
+                                    Stroke::new(1.0, p.sel_border),
+                                    egui::StrokeKind::Inside,
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(rect, 3, p.hover_bg);
+                            }
+                            let sample = egui::Rect::from_min_max(
+                                rect.min + vec2(6.0, 5.0),
+                                rect.max - vec2(6.0, 19.0),
+                            );
+                            widget_preview(ui.painter(), sample, tool, p);
+                            ui.painter().text(
+                                egui::pos2(rect.center().x, rect.bottom() - 9.0),
+                                egui::Align2::CENTER_CENTER,
+                                tool.name(),
+                                theme::font(11.0),
+                                p.text,
+                            );
+                            if resp.drag_started() {
+                                self.palette_drag = Some(tool);
+                            } else if resp.clicked() {
+                                self.canvas.tool = tool;
+                            }
+                            resp.on_hover_cursor(egui::CursorIcon::Grab).on_hover_text(
+                                "Drag it onto the page, or click it and then click on the page.",
+                            );
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new(
+                            "Widgets dropped in a window, panel or tabs stay inside it. \
+                             Hold Alt while dragging to pull one out.",
+                        )
+                        .size(11.0)
+                        .color(p.text_weak),
+                    );
+                });
+            });
+        });
+    }
+
+    // ------------------------------------------------------------ title bar
+
+    fn title_bar(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
+        let p = pal(ui);
+        Panel::top("ed-title").exact_size(38.0).frame(Frame::NONE).show_separator_line(false).show(
+            ui,
+            |ui| {
+                theme::title_band(ui);
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(8.0);
+                    if theme::bar_button(ui, &format!("{} Books", icons::CARET_LEFT)).on_hover_text("Back to your books").clicked()
+                    {
+                        out.close = true;
+                    }
+                    ui.add_space(8.0);
+                    let icon = self.book.icon();
+                    let picture = self.avatars.get(ui.ctx(), &icon);
+                    let (spot, resp) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::click());
+                    theme::paint_book_icon(ui, spot, picture.as_ref(), p.title_text);
+                    let resp = resp.on_hover_text("Choose an icon for this book");
+                    if resp.clicked() {
+                        self.pick_icon();
+                    }
+                    resp.context_menu(|ui| {
+                        if ui.button("Choose icon…").clicked() {
+                            ui.close();
+                            self.pick_icon();
+                        }
+                        if !icon.is_empty() && ui.button("Remove icon").clicked() {
+                            ui.close();
+                            self.book.set_icon(Vec::new());
+                        }
+                    });
+                    let title = self.book.title();
+                    let label = Label::new(
+                        RichText::new(title.as_str()).size(15.0).strong().color(p.title_text),
+                    )
+                    .sense(Sense::click());
+                    if ui.add(label).on_hover_text("Click to rename this book").clicked() {
+                        out.dialog = Some(Dialog::Prompt {
+                            title: "Rename book".to_owned(),
+                            label: "Title".to_owned(),
+                            text: title,
+                            action: PromptAction::RenameOpenBook,
+                            focus: true,
+                        });
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        if theme::bar_button(ui, &format!("{} Settings", icons::GEAR)).clicked() {
+                            out.dialog = Some(Dialog::Settings(Box::new(SettingsDialog::new(settings))));
+                        }
+                        let chat_label = if self.unread > 0 {
+                            format!("{} Chat ({})", icons::CHAT_CIRCLE_TEXT, self.unread)
+                        } else {
+                            format!("{} Chat", icons::CHAT_CIRCLE_TEXT)
+                        };
+                        let chat_shown = settings.chat_open && self.side_tab == SideTab::Chat;
+                        if self.session.is_some()
+                            && theme::button_ex(ui, &chat_label, chat_shown, vec2(0.0, 24.0))
+                                .on_hover_text("Talk with the people in this session")
+                                .clicked()
+                        {
+                            self.side_tab = SideTab::Chat;
+                            settings.chat_open = !chat_shown;
+                            out.settings_changed = true;
+                        }
+                        let open = self
+                            .comments
+                            .iter()
+                            .filter(|c| !c.resolved && Some(&c.target) == self.page.as_ref())
+                            .count();
+                        let comments_label = if open > 0 {
+                            format!("{} Comments ({open})", icons::NOTE_PENCIL)
+                        } else {
+                            format!("{} Comments", icons::NOTE_PENCIL)
+                        };
+                        let comments_shown = settings.chat_open && self.side_tab == SideTab::Comments;
+                        if theme::button_ex(ui, &comments_label, comments_shown, vec2(0.0, 24.0))
+                            .on_hover_text("Comments kept with this page")
+                            .clicked()
+                        {
+                            self.side_tab = SideTab::Comments;
+                            self.comment_section = None;
+                            settings.chat_open = !comments_shown;
+                            out.settings_changed = true;
+                        }
+                        let share = match &self.session {
+                            Some(s) if s.is_host => "Sharing…",
+                            Some(_) => "Connected",
+                            None => "Share",
+                        };
+                        let share = format!("{} {share}", icons::SHARE_NETWORK);
+                        if theme::button_ex(ui, &share, self.session.is_some(), vec2(0.0, 24.0))
+                            .on_hover_text("Invite others to work on this book with you")
+                            .clicked()
+                        {
+                            out.dialog = Some(Dialog::Share { password: String::new() });
+                        }
+                        if theme::bar_button(ui, &format!("{} Export", icons::EXPORT))
+                            .on_hover_text("Export as text, for example to give to an AI")
+                            .clicked()
+                        {
+                            out.dialog = Some(Dialog::Export { scope: 0, built: None, text: String::new() });
+                        }
+                        if theme::bar_button(ui, &format!("{} Versions", icons::CLOCK_COUNTER_CLOCKWISE))
+                            .on_hover_text("Save and restore versions of this book")
+                            .clicked()
+                        {
+                            out.dialog = Some(Dialog::Versions { name: String::new() });
+                        }
+                        theme::bar_separator(ui);
+                        let redo = ui
+                            .add_enabled_ui(self.book.can_redo(), |ui| {
+                                theme::bar_button(ui, icons::ARROW_U_UP_RIGHT).on_hover_text("Redo")
+                            })
+                            .inner;
+                        if redo.clicked() {
+                            self.book.redo();
+                        }
+                        let undo = ui
+                            .add_enabled_ui(self.book.can_undo(), |ui| {
+                                theme::bar_button(ui, icons::ARROW_U_UP_LEFT).on_hover_text("Undo")
+                            })
+                            .inner;
+                        if undo.clicked() {
+                            self.book.undo();
+                        }
+                        if let Some(session) = &self.session {
+                            theme::bar_separator(ui);
+                            for peer in session.peers.values() {
+                                let pic = self.avatars.get(ui.ctx(), &peer.avatar);
+                                let color = rgb3(peer.color);
+                                theme::avatar(ui, 26.0, &peer.name, color, pic.as_ref(), &peer.name);
+                            }
+                            let pic = self.avatars.get(ui.ctx(), &settings.avatar);
+                            let me = settings.color32();
+                            theme::avatar(ui, 26.0, &settings.name, me, pic.as_ref(), "You");
+                        }
+                    });
+                });
+            },
+        );
+    }
+
+    // ------------------------------------------------------------- tool bar
+
+    fn tool_bar(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
+        let p = pal(ui);
+        let page = self.page.clone();
+        Panel::top("ed-tools").exact_size(38.0).frame(Frame::NONE).show_separator_line(false).show(
+            ui,
+            |ui| {
+                theme::command_band(ui);
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    ui.add_space(8.0);
+                    let groups: [&[Tool]; 2] = [&Tool::BASIC, &Tool::SHAPES];
+                    for (i, group) in groups.into_iter().enumerate() {
+                        if i > 0 {
+                            theme::bar_separator(ui);
+                        }
+                        for &tool in group {
+                            let selected = self.canvas.tool == tool;
+                            let key = settings.key_label(crate::keys::Action::Tool(tool));
+                            let key = key.as_deref();
+                            if theme::icon_tool_button(ui, 30.0, selected, &tool.tip(key), tool.icon(), key)
+                                .clicked()
+                            {
+                                self.canvas.tool = tool;
+                            }
+                        }
+                    }
+                    let picture =
+                        theme::icon_tool_button(ui, 30.0, false, "Insert a picture", icons::IMAGE, None);
+
+                    theme::bar_separator(ui);
+                    let label = format!("{} Widgets", icons::SQUARES_FOUR);
+                    if theme::button_ex(ui, &label, settings.show_widgets, vec2(0.0, 24.0))
+                        .on_hover_text("Show or hide the palette of interface widgets")
+                        .clicked()
+                    {
+                        settings.show_widgets = !settings.show_widgets;
+                        out.settings_changed = true;
+                    }
+                    if picture.clicked() {
+                        self.pick_image();
+                    }
+
+                    theme::bar_separator(ui);
+                    let mut restyle = false;
+                    for c in STROKES {
+                        let color = hex(c);
+                        let shown = Some(adapt(color, p.dark));
+                        if theme::swatch(ui, shown, self.canvas.stroke == color, "Line colour").clicked()
+                        {
+                            self.canvas.stroke = color;
+                            restyle = true;
+                        }
+                    }
+                    theme::bar_separator(ui);
+                    if theme::swatch(ui, None, self.canvas.fill.is_none(), "No fill").clicked() {
+                        self.canvas.fill = None;
+                        restyle = true;
+                    }
+                    for c in FILLS {
+                        let color = hex(c);
+                        let shown = Some(adapt(color, p.dark));
+                        let selected = self.canvas.fill == Some(color);
+                        if theme::swatch(ui, shown, selected, "Fill colour").clicked() {
+                            self.canvas.fill = Some(color);
+                            restyle = true;
+                        }
+                    }
+                    theme::bar_separator(ui);
+                    for (i, w) in WIDTHS.into_iter().enumerate() {
+                        let selected = self.canvas.width == w;
+                        let icon = |painter: &egui::Painter, rect: egui::Rect, color: Color32| {
+                            painter.line_segment(
+                                [rect.left_center(), rect.right_center()],
+                                Stroke::new(1.0 + i as f32 * 1.5, color),
+                            );
+                        };
+                        if theme::tool_button(ui, 30.0, selected, "Line thickness", icon).clicked() {
+                            self.canvas.width = w;
+                            restyle = true;
+                        }
+                    }
+                    if restyle {
+                        if let Some(page) = &page {
+                            self.canvas.apply_style(&mut self.book, page);
+                        }
+                    }
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        ui.add_space(8.0);
+                        if theme::bar_button(ui, icons::MAGNIFYING_GLASS_PLUS).on_hover_text("Zoom in").clicked() {
+                            self.canvas.zoom_by(1.25);
+                        }
+                        let percent = format!("{:.0}%", self.canvas.zoom * 100.0);
+                        if theme::button_ex(ui, &percent, false, vec2(52.0, 24.0))
+                            .on_hover_text("Reset the view")
+                            .clicked()
+                        {
+                            self.canvas.reset_view();
+                        }
+                        if theme::bar_button(ui, icons::MAGNIFYING_GLASS_MINUS).on_hover_text("Zoom out").clicked() {
+                            self.canvas.zoom_by(0.8);
+                        }
+                    });
+                });
+            },
+        );
+    }
+
+    fn pick_icon(&mut self) {
+        match theme::pick_square_picture() {
+            Some(Ok(png)) => self.book.set_icon(png),
+            Some(Err(e)) => self.notice = Some(format!("That picture could not be used: {e}")),
+            None => {}
+        }
+    }
+
+    fn pick_image(&mut self) {
+        let Some(page) = self.page.clone() else { return };
+        let picked = rfd::FileDialog::new()
+            .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+            .pick_file();
+        let Some(path) = picked else { return };
+        let result = std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| {
+            let at = self.canvas.view_center();
+            self.canvas.insert_image(&mut self.book, &page, bytes, at)
+        });
+        if let Err(e) = result {
+            self.notice = Some(format!("Could not insert that picture: {e}"));
+        }
+    }
+
+    // ----------------------------------------------------------- status bar
+
+    fn status_bar(&mut self, ui: &mut Ui) {
+        let p = pal(ui);
+        Panel::bottom("ed-status").exact_size(24.0).frame(Frame::NONE).show_separator_line(false).show(
+            ui,
+            |ui| {
+                ui.painter().rect_filled(ui.max_rect(), 0, p.window);
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    ui.max_rect().top() + 0.5,
+                    Stroke::new(1.0, p.border_soft),
+                );
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(8.0);
+                    let share = match &self.session {
+                        Some(s) => {
+                            let n = s.peers.len() + 1;
+                            format!("{} - {} {}", s.status, n, if n == 1 { "person" } else { "people" })
+                        }
+                        None => "Not shared".to_owned(),
+                    };
+                    ui.label(RichText::new(share).size(12.0).color(p.text_weak));
+                    if let Some(notice) = &self.notice {
+                        theme::bar_separator(ui);
+                        ui.label(RichText::new(notice.as_str()).size(12.0).color(p.text));
+                        if ui.small_button("Dismiss").clicked() {
+                            self.notice = None;
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(8.0);
+                        let saved = if self.book.dirty { "Saving…" } else { "All changes saved" };
+                        ui.label(RichText::new(saved).size(12.0).color(p.text_weak));
+                    });
+                });
+            },
+        );
+    }
+
+    // -------------------------------------------------------------- outline
+
+    fn outline_panel(
+        &mut self,
+        ui: &mut Ui,
+        outline: &[crate::book::Chapter],
+        out: &mut EditorOut,
+    ) {
+        let p = pal(ui);
+        let mut action = None;
+        let frame = Frame::new().fill(p.panel).inner_margin(Margin::same(4));
+        Panel::left("ed-outline")
+            .default_size(210.0)
+            .size_range(150.0..=380.0)
+            .resizable(true)
+            .frame(frame)
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.horizontal(|ui| {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Contents").size(12.0).color(p.text_weak));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.small_button("+ Section").clicked() {
+                            action = Some(OutlineAction::AddChapter(String::new()));
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                    // Everything nested deeper than this is inside a closed section.
+                    let mut closed_at: Option<usize> = None;
+                    for chapter in outline {
+                        if closed_at.is_some_and(|depth| chapter.depth > depth) {
+                            continue;
+                        }
+                        closed_at = None;
+                        let inset = chapter.depth as f32 * 14.0;
+                        let open = !self.collapsed.contains(&chapter.id);
+                        let label = format!("{}  {}", icons::FOLDER_SIMPLE, chapter.title);
+                        let row = theme::list_row(ui, &label, false, 14.0 + inset, true);
+                        let c = Pos2::new(row.rect.left() + 11.0 + inset, row.rect.center().y);
+                        let tri = if open {
+                            vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 3.5)]
+                        } else {
+                            vec![c + vec2(-2.5, -4.0), c + vec2(3.5, 0.0), c + vec2(-2.5, 4.0)]
+                        };
+                        ui.painter().add(Shape::convex_polygon(tri, p.text_weak, Stroke::NONE));
+                        if self.comment_badge(ui, row.rect, &chapter.id).1 {
+                            self.comment_section = Some(chapter.id.clone());
+                            self.open_comments = true;
+                        }
+                        if row.double_clicked() {
+                            out.dialog = Some(Dialog::Prompt {
+                                title: "Rename section".to_owned(),
+                                label: "Name".to_owned(),
+                                text: chapter.title.clone(),
+                                action: PromptAction::RenameChapter(chapter.id.clone()),
+                                focus: true,
+                            });
+                        } else if row.clicked() {
+                            if open {
+                                self.collapsed.insert(chapter.id.clone());
+                            } else {
+                                self.collapsed.remove(&chapter.id);
+                            }
+                        }
+                        row.context_menu(|ui| {
+                            if ui.button("Add page").clicked() {
+                                action = Some(OutlineAction::AddPage(chapter.id.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Add subsection").clicked() {
+                                action = Some(OutlineAction::AddChapter(chapter.id.clone()));
+                                ui.close();
+                            }
+                            if ui.button("Comments").clicked() {
+                                self.comment_section = Some(chapter.id.clone());
+                                self.open_comments = true;
+                                ui.close();
+                            }
+                            if ui.button("Rename…").clicked() {
+                                out.dialog = Some(Dialog::Prompt {
+                                    title: "Rename section".to_owned(),
+                                    label: "Name".to_owned(),
+                                    text: chapter.title.clone(),
+                                    action: PromptAction::RenameChapter(chapter.id.clone()),
+                                    focus: true,
+                                });
+                                ui.close();
+                            }
+                            if ui.button("Move up").clicked() {
+                                action = Some(OutlineAction::MoveChapter(chapter.id.clone(), -1));
+                                ui.close();
+                            }
+                            if ui.button("Move down").clicked() {
+                                action = Some(OutlineAction::MoveChapter(chapter.id.clone(), 1));
+                                ui.close();
+                            }
+                            ui.menu_button("Move into", |ui| {
+                                if !chapter.parent.is_empty() && ui.button("Top level").clicked() {
+                                    action = Some(OutlineAction::MoveChapterInto(chapter.id.clone(), String::new()));
+                                    ui.close();
+                                }
+                                let own = branch(outline, &chapter.id);
+                                for target in outline {
+                                    if own.iter().any(|c| c.id == target.id) || target.id == chapter.parent {
+                                        continue;
+                                    }
+                                    if ui.button(nested_name(target)).clicked() {
+                                        action = Some(OutlineAction::MoveChapterInto(chapter.id.clone(), target.id.clone()));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                            ui.separator();
+                            if ui.button("Delete section…").clicked() {
+                                let inside = branch(outline, &chapter.id);
+                                let pages: usize = inside.iter().map(|c| c.pages.len()).sum();
+                                let nested = match inside.len() - 1 {
+                                    0 => String::new(),
+                                    n => format!(", its {n} subsection(s)"),
+                                };
+                                out.dialog = Some(Dialog::Confirm {
+                                    title: "Delete section".to_owned(),
+                                    message: format!(
+                                        "Delete \"{}\"{nested} and {pages} page(s)?",
+                                        chapter.title
+                                    ),
+                                    action: ConfirmAction::DeleteChapter(chapter.id.clone()),
+                                });
+                                ui.close();
+                            }
+                        });
+                        if !open {
+                            closed_at = Some(chapter.depth);
+                            continue;
+                        }
+                        for page in &chapter.pages {
+                            let selected = self.page.as_deref() == Some(page.id.as_str());
+                            let label = format!("{}  {}", icons::FILE, page.title);
+                            let row = theme::list_row(ui, &label, selected, 22.0 + inset, false);
+                            // Who is on this page right now.
+                            let (badge, comments_clicked) = self.comment_badge(ui, row.rect, &page.id);
+                            if comments_clicked {
+                                action = Some(OutlineAction::Select(page.id.clone()));
+                                self.open_comments = true;
+                            }
+                            if let Some(session) = &self.session {
+                                let mut x = row.rect.right() - 4.0 - badge;
+                                for peer in session.peers.values().filter(|peer| peer.page == page.id) {
+                                    let at = Pos2::new(x - 18.0, row.rect.center().y - 9.0);
+                                    let spot = egui::Rect::from_min_size(at, vec2(18.0, 18.0));
+                                    let pic = self.avatars.get(ui.ctx(), &peer.avatar);
+                                    theme::paint_avatar(ui, spot, &peer.name, rgb3(peer.color), pic.as_ref());
+                                    x -= 20.0;
+                                }
+                            }
+                            if row.double_clicked() {
+                                out.dialog = Some(Dialog::Prompt {
+                                    title: "Rename page".to_owned(),
+                                    label: "Title".to_owned(),
+                                    text: page.title.clone(),
+                                    action: PromptAction::RenamePage(page.id.clone()),
+                                    focus: true,
+                                });
+                            } else if row.clicked() {
+                                action = Some(OutlineAction::Select(page.id.clone()));
+                            }
+                            row.context_menu(|ui| {
+                                if ui.button("Rename…").clicked() {
+                                    out.dialog = Some(Dialog::Prompt {
+                                        title: "Rename page".to_owned(),
+                                        label: "Title".to_owned(),
+                                        text: page.title.clone(),
+                                        action: PromptAction::RenamePage(page.id.clone()),
+                                        focus: true,
+                                    });
+                                    ui.close();
+                                }
+                                if ui.button("Comments").clicked() {
+                                    action = Some(OutlineAction::Select(page.id.clone()));
+                                    self.open_comments = true;
+                                    ui.close();
+                                }
+                                if ui.button("Move up").clicked() {
+                                    action = Some(OutlineAction::MovePage(page.id.clone(), -1));
+                                    ui.close();
+                                }
+                                if ui.button("Move down").clicked() {
+                                    action = Some(OutlineAction::MovePage(page.id.clone(), 1));
+                                    ui.close();
+                                }
+                                ui.menu_button("Move to section", |ui| {
+                                    for target in outline.iter().filter(|c| c.id != chapter.id) {
+                                        if ui.button(nested_name(target)).clicked() {
+                                            action = Some(OutlineAction::MovePageTo(page.id.clone(), target.id.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                                ui.separator();
+                                if ui.button("Delete page…").clicked() {
+                                    out.dialog = Some(Dialog::Confirm {
+                                        title: "Delete page".to_owned(),
+                                        message: format!("Delete the page \"{}\"?", page.title),
+                                        action: ConfirmAction::DeletePage(page.id.clone()),
+                                    });
+                                    ui.close();
+                                }
+                            });
+                        }
+                        let add = ui
+                            .horizontal(|ui| {
+                                ui.add_space(24.0 + inset);
+                                ui.add(
+                                    Label::new(RichText::new("+ Add page").size(12.0).color(p.text_weak))
+                                        .selectable(false)
+                                        .sense(Sense::click()),
+                                )
+                            })
+                            .inner;
+                        if add.clicked() {
+                            action = Some(OutlineAction::AddPage(chapter.id.clone()));
+                        }
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+
+        // Going to a page brings its own comments back into the panel.
+        if matches!(action, Some(OutlineAction::Select(_) | OutlineAction::AddPage(_) | OutlineAction::AddChapter(_))) {
+            self.comment_section = None;
+        }
+        match action {
+            Some(OutlineAction::AddChapter(parent)) => {
+                let n = outline.iter().filter(|c| c.parent == parent).count() + 1;
+                let word = if parent.is_empty() { "Section" } else { "Subsection" };
+                self.collapsed.remove(&parent);
+                let chapter = self.book.add_chapter(&format!("{word} {n}"), &parent);
+                self.page = Some(self.book.add_page(&chapter, "Page 1"));
+            }
+            Some(OutlineAction::AddPage(chapter)) => {
+                let n = outline.iter().find(|c| c.id == chapter).map_or(0, |c| c.pages.len());
+                self.page = Some(self.book.add_page(&chapter, &format!("Page {}", n + 1)));
+                self.collapsed.remove(&chapter);
+            }
+            Some(OutlineAction::Select(page)) => self.page = Some(page),
+            Some(OutlineAction::MovePage(page, delta)) => self.book.move_page(&page, delta),
+            Some(OutlineAction::MovePageTo(page, chapter)) => self.book.move_page_to(&page, &chapter),
+            Some(OutlineAction::MoveChapter(chapter, delta)) => self.book.move_chapter(&chapter, delta),
+            Some(OutlineAction::MoveChapterInto(chapter, parent)) => {
+                self.collapsed.remove(&parent);
+                self.book.move_chapter_into(&chapter, &parent);
+            }
+            None => {}
+        }
+    }
+
+    /// The comments button at the right of an outline row: the number of open
+    /// comments, or just an icon while the pointer is on the row. Returns the
+    /// width used and whether it was clicked.
+    fn comment_badge(&self, ui: &Ui, row: egui::Rect, target: &str) -> (f32, bool) {
+        let open = self.comments.iter().filter(|c| c.target == target && !c.resolved).count();
+        if open == 0 && !ui.rect_contains_pointer(row) {
+            return (0.0, false);
+        }
+        let p = pal(ui);
+        let label = if open == 0 {
+            icons::NOTE_PENCIL.to_owned()
+        } else {
+            format!("{} {open}", icons::NOTE_PENCIL)
+        };
+        let galley = ui.painter().layout_no_wrap(label, theme::font(12.0), p.text_weak);
+        let size = vec2(galley.size().x + 10.0, row.height());
+        let area = egui::Rect::from_min_size(Pos2::new(row.right() - size.x, row.top()), size);
+        let id = ui.scope_id().with(("comments", target));
+        let resp = ui
+            .interact(area, id, Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Comments");
+        let color = if resp.hovered() { p.text } else { p.text_weak };
+        ui.painter().galley_with_override_text_color(area.center() - galley.size() / 2.0, galley, color);
+        (size.x, resp.clicked())
+    }
+
+    // ------------------------------------------------------------- comments
+
+    /// What the comments panel is about: icon, title and id of the chosen
+    /// section, or else of the current page.
+    fn comment_subject(&self) -> Option<(&'static str, String, String)> {
+        let outline = self.book.outline();
+        if let Some(c) = outline.iter().find(|c| Some(&c.id) == self.comment_section.as_ref()) {
+            return Some((icons::FOLDER_SIMPLE, c.title.clone(), c.id.clone()));
+        }
+        outline
+            .iter()
+            .flat_map(|c| c.pages.iter())
+            .find(|pg| Some(&pg.id) == self.page.as_ref())
+            .map(|pg| (icons::FILE, pg.title.clone(), pg.id.clone()))
+    }
+
+    fn comments_body(&mut self, ui: &mut Ui, settings: &Settings) {
+        let p = pal(ui);
+        let Some((_, _, target)) = self.comment_subject() else {
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new("Open a page to see its comments.").color(p.text_weak));
+            });
+            return;
+        };
+
+        Panel::bottom("comment-input")
+            .frame(Frame::new().inner_margin(Margin::same(6)))
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                let field = ui.add(
+                    TextEdit::singleline(&mut self.comment_input)
+                        .hint_text("Write a comment")
+                        .desired_width(f32::INFINITY),
+                );
+                let enter = ui.ctx().input(|i| i.key_pressed(Key::Enter));
+                if field.lost_focus() && enter {
+                    let text = self.comment_input.trim().to_owned();
+                    self.comment_input.clear();
+                    if !text.is_empty() {
+                        self.book.add_comment(&target, &settings.name, settings.color, &text);
+                    }
+                    field.request_focus();
+                }
+            });
+
+        let mut action = None;
+        CentralPanel::default().frame(Frame::new().inner_margin(Margin::same(8))).show(ui, |ui| {
+            ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                let mut any = false;
+                for comment in self.comments.iter().filter(|c| c.target == target) {
+                    any = true;
+                    let ink = if comment.resolved { p.text_weak } else { p.text };
+                    Frame::new()
+                        .fill(p.input_bg)
+                        .stroke(Stroke::new(1.0, p.border_soft))
+                        .corner_radius(6)
+                        .inner_margin(Margin::same(7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let name = adapt_name(rgb3(comment.color), p.dark);
+                                ui.label(RichText::new(comment.author.as_str()).size(11.5).strong().color(name));
+                                ui.label(RichText::new(ago(comment.ts)).size(10.5).color(p.text_weak));
+                                if comment.resolved {
+                                    let done = format!("{} resolved", icons::CHECK_CIRCLE);
+                                    ui.label(RichText::new(done).size(10.5).color(p.text_weak));
+                                }
+                            });
+                            ui.label(RichText::new(comment.text.as_str()).size(12.5).color(ink));
+                            ui.horizontal(|ui| {
+                                let verb = if comment.resolved { "Reopen" } else { "Resolve" };
+                                if ui.small_button(verb).clicked() {
+                                    action = Some(CommentAction::Resolve(comment.id.clone(), !comment.resolved));
+                                }
+                                if ui.small_button("Delete").clicked() {
+                                    action = Some(CommentAction::Delete(comment.id.clone()));
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                if !any {
+                    ui.label(RichText::new("No comments yet.").size(11.5).italics().color(p.text_weak));
+                }
+            });
+        });
+        match action {
+            Some(CommentAction::Resolve(id, resolved)) => self.book.resolve_comment(&id, resolved),
+            Some(CommentAction::Delete(id)) => self.book.delete_comment(&id),
+            None => {}
+        }
+    }
+
+    // ----------------------------------------------------------------- chat
+
+    fn chat_panel(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
+        let p = pal(ui);
+        let frame = Frame::new().fill(p.panel);
+        Panel::right("ed-chat")
+            .default_size(260.0)
+            .size_range(200.0..=440.0)
+            .resizable(true)
+            .frame(frame)
+            .show(ui, |ui| {
+                Panel::top("chat-head")
+                    .exact_size(26.0)
+                    .frame(Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        theme::command_band(ui);
+                        ui.horizontal_centered(|ui| {
+                            ui.add_space(8.0);
+                            let heading = match self.side_tab {
+                                SideTab::Chat => "Chat".to_owned(),
+                                SideTab::Comments => match self.comment_subject() {
+                                    Some((icon, title, _)) => format!("Comments · {icon} {title}"),
+                                    None => "Comments".to_owned(),
+                                },
+                            };
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(6.0);
+                                if ui.small_button("Hide").clicked() {
+                                    settings.chat_open = false;
+                                    out.settings_changed = true;
+                                }
+                                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                    ui.add(Label::new(RichText::new(heading).size(12.5).strong()).truncate());
+                                });
+                            });
+                        });
+                    });
+
+                if self.side_tab == SideTab::Comments {
+                    self.comments_body(ui, settings);
+                    return;
+                }
+
+                let connected = self.session.is_some();
+                Panel::bottom("chat-input")
+                    .frame(Frame::new().inner_margin(Margin::same(6)))
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.add_enabled_ui(connected, |ui| {
+                            let hint = if connected { "Write a message" } else { "Not shared yet" };
+                            let field = ui.add(
+                                TextEdit::singleline(&mut self.chat_input)
+                                    .hint_text(hint)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            let enter = ui.ctx().input(|i| i.key_pressed(Key::Enter));
+                            if field.lost_focus() && enter {
+                                let text = self.chat_input.trim().to_owned();
+                                self.chat_input.clear();
+                                if !text.is_empty() {
+                                    let line = ChatLine {
+                                        name: settings.name.clone(),
+                                        color: settings.color,
+                                        text,
+                                        ts: now_ms(),
+                                    };
+                                    if let Some(session) = &self.session {
+                                        session.broadcast(Msg::Chat(line.clone()));
+                                    }
+                                    self.chat.push(line);
+                                }
+                                field.request_focus();
+                            }
+                        });
+                    });
+
+                CentralPanel::default().frame(Frame::new().inner_margin(Margin::same(8))).show(
+                    ui,
+                    |ui| {
+                        if let Some(session) = &self.session {
+                            for peer in session.peers.values() {
+                                ui.horizontal(|ui| {
+                                    let pic = self.avatars.get(ui.ctx(), &peer.avatar);
+                                    let color = rgb3(peer.color);
+                                    theme::avatar(ui, 22.0, &peer.name, color, pic.as_ref(), &peer.name);
+                                    ui.label(RichText::new(peer.name.as_str()).size(12.0));
+                                });
+                            }
+                            if !session.peers.is_empty() {
+                                ui.separator();
+                            }
+                        }
+                        if self.chat.is_empty() {
+                            let hint = if connected {
+                                "No messages yet."
+                            } else {
+                                "Share this book to chat with the people you invite."
+                            };
+                            ui.label(RichText::new(hint).size(12.0).color(p.text_weak));
+                        }
+                        ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                let width = ui.available_width();
+                                let gutter = 34.0; // avatar plus the bubble's tail
+                                let radius = 11_u8;
+                                let mut top_of_run = egui::Pos2::ZERO;
+                                for (index, line) in self.chat.iter().enumerate() {
+                                    // Session events ("X joined") sit centred between bubbles.
+                                    if line.name.is_empty() {
+                                        ui.add_space(6.0);
+                                        ui.vertical_centered(|ui| {
+                                            ui.label(
+                                                RichText::new(line.text.as_str())
+                                                    .size(11.0)
+                                                    .italics()
+                                                    .color(p.text_weak),
+                                            );
+                                        });
+                                        continue;
+                                    }
+                                    let same = |other: Option<&ChatLine>| {
+                                        other.is_some_and(|o| o.name == line.name && o.color == line.color)
+                                    };
+                                    let first = !same(index.checked_sub(1).and_then(|i| self.chat.get(i)));
+                                    let last = !same(self.chat.get(index + 1));
+                                    let mine = line.name == settings.name && line.color == settings.color;
+                                    let color = rgb3(line.color);
+                                    let ink = if mine { Color32::WHITE } else { p.text };
+                                    let faint = if mine { Color32::from_white_alpha(190) } else { p.text_weak };
+
+                                    // The first bubble of a run carries who and when.
+                                    let when = crate::book::ago(line.ts);
+                                    let header = first.then(|| {
+                                        let name = (!mine).then(|| {
+                                            ui.painter().layout_no_wrap(
+                                                line.name.clone(),
+                                                theme::font(11.5),
+                                                adapt_name(color, p.dark),
+                                            )
+                                        });
+                                        let time =
+                                            ui.painter().layout_no_wrap(when, theme::font(10.0), faint);
+                                        (name, time)
+                                    });
+                                    let header_w = header.as_ref().map_or(0.0, |(name, time)| {
+                                        name.as_ref().map_or(0.0, |n| n.size().x + 8.0) + time.size().x
+                                    });
+                                    let header_h = if header.is_some() { 15.0 } else { 0.0 };
+
+                                    let wrap = ((width - gutter - 10.0) * 0.92 - 20.0).max(40.0);
+                                    let body = ui.painter().layout(
+                                        line.text.clone(),
+                                        theme::font(12.5),
+                                        ink,
+                                        wrap,
+                                    );
+                                    let size = vec2(
+                                        body.size().x.max(header_w) + 20.0,
+                                        body.size().y + header_h + 10.0,
+                                    );
+
+                                    // Bubbles of one run touch; runs are set apart.
+                                    ui.add_space(if first { 9.0 } else { 1.0 });
+                                    let (row, _) =
+                                        ui.allocate_exact_size(vec2(width, size.y), Sense::hover());
+                                    let left = if mine { row.right() - size.x - 9.0 } else { row.left() + gutter };
+                                    let bubble =
+                                        egui::Rect::from_min_size(egui::pos2(left, row.top()), size);
+
+                                    // Square off the corners where bubbles of a run meet,
+                                    // and the one the tail grows out of.
+                                    let joined = 3_u8;
+                                    let near_top = if first { 0 } else { joined };
+                                    let near_bottom = if last { radius } else { joined };
+                                    let corners = if mine {
+                                        egui::CornerRadius { nw: radius, sw: radius, ne: near_top, se: near_bottom }
+                                    } else {
+                                        egui::CornerRadius { ne: radius, se: radius, nw: near_top, sw: near_bottom }
+                                    };
+                                    let fill = if mine { color } else { p.input_bg };
+                                    let edge = if mine { Stroke::NONE } else { Stroke::new(1.0, p.border_soft) };
+                                    ui.painter().rect(bubble, corners, fill, edge, egui::StrokeKind::Inside);
+
+                                    if first {
+                                        // The tail points at the sender's picture.
+                                        let (corner, dir) = if mine {
+                                            (bubble.right_top(), 1.0)
+                                        } else {
+                                            (bubble.left_top(), -1.0)
+                                        };
+                                        let tip = corner + vec2(8.0 * dir, 0.0);
+                                        let base = corner + vec2(0.0, 10.0);
+                                        let inner = corner + vec2(-1.5 * dir, 0.0);
+                                        ui.painter().add(Shape::convex_polygon(
+                                            vec![inner, tip, base, inner + vec2(0.0, 10.0)],
+                                            fill,
+                                            Stroke::NONE,
+                                        ));
+                                        if !mine {
+                                            ui.painter().line_segment([corner + vec2(0.0, 0.5), tip + vec2(0.0, 0.5)], edge);
+                                            ui.painter().line_segment([tip, base], edge);
+                                        }
+                                        top_of_run = row.left_top();
+                                    }
+
+                                    let mut at = bubble.min + vec2(10.0, 5.0);
+                                    if let Some((name, time)) = header {
+                                        let mut x = at.x;
+                                        if let Some(name) = name {
+                                            let w = name.size().x;
+                                            ui.painter().galley(egui::pos2(x, at.y), name, p.text);
+                                            x += w + 8.0;
+                                        }
+                                        ui.painter().galley(egui::pos2(x, at.y + 1.5), time, faint);
+                                        at.y += header_h;
+                                    }
+                                    ui.painter().galley(at, body, ink);
+
+                                    if !mine && first {
+                                        let picture = self
+                                            .session
+                                            .iter()
+                                            .flat_map(|s| s.peers.values())
+                                            .find(|peer| peer.name == line.name && peer.color == line.color)
+                                            .and_then(|peer| self.avatars.get(ui.ctx(), &peer.avatar));
+                                        let spot = egui::Rect::from_min_size(top_of_run, vec2(24.0, 24.0));
+                                        theme::paint_avatar(ui, spot, &line.name, color, picture.as_ref());
+                                    }
+                                }
+                            });
+                    },
+                );
+            });
+    }
+}
+
+/// A section's name in a menu, set in to show how deep it is.
+fn nested_name(chapter: &Chapter) -> String {
+    format!("{}{}  {}", "    ".repeat(chapter.depth), icons::FOLDER_SIMPLE, chapter.title)
+}
+
+/// Keep collaborator names readable on the dark panel.
+fn adapt_name(c: Color32, dark: bool) -> Color32 {
+    if dark { c.lerp_to_gamma(Color32::WHITE, 0.35) } else { c }
+}

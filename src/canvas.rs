@@ -1,0 +1,1995 @@
+//! The infinite page canvas: painting, tools, selection, text editing.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use egui::{
+    CornerRadius,
+    Align2, Color32, CursorIcon, Id, Key, Painter, PointerButton, Pos2, Rect, Sense, Shape,
+    Stroke, StrokeKind, TextEdit, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2,
+};
+
+use egui_phosphor::regular as icons;
+
+use crate::book::{Book, Element, Kind, new_id};
+use crate::keys::{Action, Keymap, Layout};
+use crate::theme::{self, Palette, font, page_font, pal};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Select,
+    Pan,
+    Pen,
+    Eraser,
+    Rect,
+    Ellipse,
+    Diamond,
+    Line,
+    Arrow,
+    Text,
+    Note,
+    UiWindow,
+    UiButton,
+    UiInput,
+    UiCheck,
+    UiRadio,
+    UiToggle,
+    UiDropdown,
+    UiSlider,
+    UiProgress,
+    UiTabs,
+    UiPanel,
+}
+
+impl Tool {
+    pub const BASIC: [Tool; 4] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser];
+    pub const SHAPES: [Tool; 7] = [
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Diamond,
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Text,
+        Tool::Note,
+    ];
+    /// Interface widgets, offered from the Widgets menu.
+    pub const WIDGETS: [Tool; 11] = [
+        Tool::UiWindow,
+        Tool::UiPanel,
+        Tool::UiTabs,
+        Tool::UiButton,
+        Tool::UiInput,
+        Tool::UiDropdown,
+        Tool::UiCheck,
+        Tool::UiRadio,
+        Tool::UiToggle,
+        Tool::UiSlider,
+        Tool::UiProgress,
+    ];
+
+    /// The tools that sit directly on the toolbar, in display order.
+    pub const ALL: [Tool; 11] = [
+        Tool::Select,
+        Tool::Pan,
+        Tool::Pen,
+        Tool::Eraser,
+        Tool::Rect,
+        Tool::Ellipse,
+        Tool::Diamond,
+        Tool::Line,
+        Tool::Arrow,
+        Tool::Text,
+        Tool::Note,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Select => "Select and move",
+            Tool::Pan => "Pan the page (or hold Space)",
+            Tool::Pen => "Pen",
+            Tool::Eraser => "Eraser",
+            Tool::Rect => "Rectangle",
+            Tool::Ellipse => "Ellipse",
+            Tool::Diamond => "Diamond",
+            Tool::Line => "Line",
+            Tool::Arrow => "Arrow",
+            Tool::Text => "Text",
+            Tool::Note => "Sticky note",
+            Tool::UiWindow => "Window",
+            Tool::UiButton => "Button",
+            Tool::UiInput => "Text field",
+            Tool::UiCheck => "Checkbox",
+            Tool::UiRadio => "Radio button",
+            Tool::UiToggle => "Toggle",
+            Tool::UiDropdown => "Dropdown",
+            Tool::UiSlider => "Slider",
+            Tool::UiProgress => "Progress bar",
+            Tool::UiTabs => "Tabs",
+            Tool::UiPanel => "Panel",
+        }
+    }
+
+    /// Tooltip text; `key` is the label of its shortcut, if it has one.
+    pub fn tip(self, key: Option<&str>) -> String {
+        match key {
+            Some(key) => format!("{}  [{key}]", self.name()),
+            None => self.name().to_owned(),
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Tool::Select => icons::CURSOR,
+            Tool::Pan => icons::HAND,
+            Tool::Pen => icons::PENCIL_SIMPLE,
+            Tool::Eraser => icons::ERASER,
+            Tool::Rect => icons::RECTANGLE,
+            Tool::Ellipse => icons::CIRCLE,
+            Tool::Diamond => icons::DIAMOND,
+            Tool::Line => icons::LINE_SEGMENT,
+            Tool::Arrow => icons::ARROW_UP_RIGHT,
+            Tool::Text => icons::TEXT_T,
+            Tool::Note => icons::NOTE_BLANK,
+            Tool::UiWindow => icons::APP_WINDOW,
+            Tool::UiButton => icons::CURSOR_CLICK,
+            Tool::UiInput => icons::TEXTBOX,
+            Tool::UiCheck => icons::CHECK_SQUARE,
+            Tool::UiRadio => icons::RADIO_BUTTON,
+            Tool::UiToggle => icons::TOGGLE_LEFT,
+            Tool::UiDropdown => icons::CARET_CIRCLE_DOWN,
+            Tool::UiSlider => icons::SLIDERS_HORIZONTAL,
+            Tool::UiProgress => icons::BATTERY_MEDIUM,
+            Tool::UiTabs => icons::TABS,
+            Tool::UiPanel => icons::FRAME_CORNERS,
+        }
+    }
+
+    fn kind(self) -> Option<Kind> {
+        Some(match self {
+            Tool::Rect => Kind::Rect,
+            Tool::Ellipse => Kind::Ellipse,
+            Tool::Diamond => Kind::Diamond,
+            Tool::Line => Kind::Line,
+            Tool::Arrow => Kind::Arrow,
+            Tool::Note => Kind::Note,
+            Tool::UiWindow => Kind::UiWindow,
+            Tool::UiButton => Kind::UiButton,
+            Tool::UiInput => Kind::UiInput,
+            Tool::UiCheck => Kind::UiCheck,
+            Tool::UiRadio => Kind::UiRadio,
+            Tool::UiToggle => Kind::UiToggle,
+            Tool::UiDropdown => Kind::UiDropdown,
+            Tool::UiSlider => Kind::UiSlider,
+            Tool::UiProgress => Kind::UiProgress,
+            Tool::UiTabs => Kind::UiTabs,
+            Tool::UiPanel => Kind::UiPanel,
+            _ => return None,
+        })
+    }
+}
+
+/// World <-> screen mapping.
+#[derive(Clone, Copy)]
+struct View {
+    origin: Vec2,
+    zoom: f32,
+}
+
+impl View {
+    fn s(&self, w: Pos2) -> Pos2 {
+        pos2(w.x * self.zoom + self.origin.x, w.y * self.zoom + self.origin.y)
+    }
+
+    fn w(&self, s: Pos2) -> Pos2 {
+        pos2((s.x - self.origin.x) / self.zoom, (s.y - self.origin.y) / self.zoom)
+    }
+
+    fn rect(&self, r: Rect) -> Rect {
+        Rect::from_min_max(self.s(r.min), self.s(r.max))
+    }
+}
+
+enum Drag {
+    None,
+    Draw(Vec<Pos2>),
+    Shape { start: Pos2, cur: Pos2 },
+    /// `ids` is the selection plus everything inside selected containers.
+    /// `free` is set while Alt is held: the drag may leave its container.
+    Move { start: Pos2, cur: Pos2, ids: Vec<String>, free: bool },
+    Resize { handle: usize, orig: Element, cur: Pos2 },
+    Marquee { start: Pos2, cur: Pos2 },
+    Erase { any: bool },
+}
+
+struct Editing {
+    id: String,
+    buf: String,
+    focus: bool,
+}
+
+pub struct RemoteCursor {
+    pub name: String,
+    pub color: Color32,
+    pub pos: Pos2,
+}
+
+enum MenuAction {
+    Front,
+    Back,
+    Duplicate,
+    Delete,
+    EditText,
+}
+
+pub struct Canvas {
+    pub tool: Tool,
+    pub pan: Vec2,
+    pub zoom: f32,
+    pub selection: Vec<String>,
+    pub stroke: Color32,
+    pub fill: Option<Color32>,
+    pub width: f32,
+    pub font: f32,
+    pub wheel_zooms: bool,
+    pub double_click_text: bool,
+    pub keymap: Keymap,
+    pub layout: Layout,
+    /// Cleared while a dialog is open so shortcuts do not reach the page.
+    pub keys_enabled: bool,
+    drag: Drag,
+    editing: Option<Editing>,
+    elements: Vec<Element>,
+    cache_page: String,
+    cache_rev: u64,
+    textures: HashMap<String, Option<TextureHandle>>,
+    last_rect: Rect,
+}
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self {
+            tool: Tool::Select,
+            pan: vec2(40.0, 40.0),
+            zoom: 1.0,
+            selection: Vec::new(),
+            stroke: Color32::from_rgb(0x1E, 0x1E, 0x1E),
+            fill: None,
+            width: 2.0,
+            font: 16.0,
+            wheel_zooms: false,
+            double_click_text: true,
+            keymap: Keymap::default(),
+            layout: Layout::English,
+            keys_enabled: true,
+            drag: Drag::None,
+            editing: None,
+            elements: Vec::new(),
+            cache_page: String::new(),
+            cache_rev: 0,
+            textures: HashMap::new(),
+            last_rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
+        }
+    }
+}
+
+/// Stored colours are authored for a light page. On the dark page lightness
+/// is flipped while hue is kept, so black ink becomes white ink and a red
+/// stays red, and everyone sees a legible drawing in their own theme.
+pub fn adapt(c: Color32, dark: bool) -> Color32 {
+    if !dark {
+        return c;
+    }
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    let hi = r.max(g).max(b) as i32;
+    let lo = r.min(g).min(b) as i32;
+    let f = |v: u8| (v as i32 + 255 - hi - lo).clamp(0, 255) as u8;
+    Color32::from_rgba_unmultiplied(f(r), f(g), f(b), a)
+}
+
+fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
+    let ab = b - a;
+    let len2 = ab.length_sq();
+    if len2 <= f32::EPSILON {
+        return (p - a).length();
+    }
+    let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
+    (p - (a + ab * t)).length()
+}
+
+fn stroke_points(el: &Element) -> Vec<Pos2> {
+    el.points.iter().map(|n| pos2(el.x + n[0] * el.w, el.y + n[1] * el.h)).collect()
+}
+
+fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
+    match el.kind {
+        Kind::Line | Kind::Arrow => {
+            let a = pos2(el.x, el.y);
+            let b = pos2(el.x + el.w, el.y + el.h);
+            dist_to_segment(p, a, b) <= tol + el.width / 2.0
+        }
+        Kind::Stroke => {
+            let reach = tol + el.width / 2.0;
+            if !el.rect().expand(reach).contains(p) {
+                return false;
+            }
+            let pts = stroke_points(el);
+            pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach)
+        }
+        _ => el.rect().expand(tol).contains(p),
+    }
+}
+
+fn handles(el: &Element) -> Vec<Pos2> {
+    if el.kind.is_linear() {
+        vec![pos2(el.x, el.y), pos2(el.x + el.w, el.y + el.h)]
+    } else {
+        let r = el.rect();
+        vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+    }
+}
+
+fn resized(orig: &Element, handle: usize, cur: Pos2) -> Element {
+    let mut el = orig.clone();
+    if el.kind.is_linear() {
+        if handle == 0 {
+            let end = pos2(el.x + el.w, el.y + el.h);
+            el.x = cur.x;
+            el.y = cur.y;
+            el.w = end.x - cur.x;
+            el.h = end.y - cur.y;
+        } else {
+            el.w = cur.x - el.x;
+            el.h = cur.y - el.y;
+        }
+        return el;
+    }
+    let r = orig.rect();
+    let fixed = match handle {
+        0 => r.right_bottom(),
+        1 => r.left_bottom(),
+        2 => r.left_top(),
+        _ => r.right_top(),
+    };
+    let mut nr = Rect::from_two_pos(fixed, cur);
+    if nr.width() < 4.0 {
+        nr.max.x = nr.min.x + 4.0;
+    }
+    if nr.height() < 4.0 {
+        nr.max.y = nr.min.y + 4.0;
+    }
+    if el.kind == Kind::Image && orig.w > 0.0 {
+        // Pictures keep their proportions.
+        let h = nr.width() * orig.h / orig.w;
+        if handle < 2 {
+            nr.min.y = fixed.y - h;
+            nr.max.y = fixed.y;
+        } else {
+            nr.max.y = nr.min.y + h;
+        }
+    }
+    el.x = nr.min.x;
+    el.y = nr.min.y;
+    el.w = nr.width();
+    el.h = nr.height();
+    el
+}
+
+fn default_size(kind: Kind) -> Vec2 {
+    match kind {
+        Kind::Note => vec2(160.0, 160.0),
+        Kind::UiWindow => vec2(320.0, 220.0),
+        Kind::UiButton => vec2(96.0, 30.0),
+        Kind::UiInput => vec2(180.0, 28.0),
+        Kind::UiCheck | Kind::UiRadio | Kind::UiToggle => vec2(130.0, 22.0),
+        Kind::UiDropdown => vec2(160.0, 28.0),
+        Kind::UiSlider => vec2(160.0, 22.0),
+        Kind::UiProgress => vec2(180.0, 16.0),
+        Kind::UiTabs => vec2(320.0, 200.0),
+        Kind::UiPanel => vec2(240.0, 160.0),
+        Kind::Line | Kind::Arrow => vec2(120.0, 0.0),
+        Kind::Text => vec2(240.0, 22.0),
+        _ => vec2(140.0, 90.0),
+    }
+}
+
+impl Canvas {
+    fn sync(&mut self, book: &Book, page: &str) {
+        self.elements = book.elements(page);
+        self.cache_page = page.to_owned();
+        self.cache_rev = book.rev;
+        self.selection.retain(|id| self.elements.iter().any(|e| &e.id == id));
+    }
+
+    fn commit(&mut self, book: &mut Book, page: &str) {
+        book.commit();
+        self.sync(book, page);
+    }
+
+    fn top_z(&self) -> f64 {
+        self.elements.last().map(|e| e.z).unwrap_or(0.0) + 1.0
+    }
+
+    fn find(&self, id: &str) -> Option<&Element> {
+        self.elements.iter().find(|e| e.id == id)
+    }
+
+    fn hit_test(&self, p: Pos2, tol: f32) -> Option<String> {
+        self.elements.iter().rev().find(|e| hit(e, p, tol)).map(|e| e.id.clone())
+    }
+
+    /// Centre of what is currently on screen, in page coordinates.
+    pub fn view_center(&self) -> Pos2 {
+        let c = self.last_rect.size() / 2.0 - self.pan;
+        pos2(c.x / self.zoom, c.y / self.zoom)
+    }
+
+    pub fn zoom_by(&mut self, factor: f32) {
+        let center = self.view_center();
+        self.zoom = (self.zoom * factor).clamp(0.1, 8.0);
+        self.pan = self.last_rect.size() / 2.0 - center.to_vec2() * self.zoom;
+    }
+
+    pub fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan = vec2(40.0, 40.0);
+    }
+
+    /// Apply the current stroke / fill / width to the selection.
+    pub fn apply_style(&mut self, book: &mut Book, page: &str) {
+        if self.selection.is_empty() {
+            return;
+        }
+        for id in self.selection.clone() {
+            if let Some(mut el) = self.find(&id).cloned() {
+                el.stroke = self.stroke;
+                el.width = self.width;
+                if !matches!(el.kind, Kind::Stroke | Kind::Line | Kind::Arrow | Kind::Text) {
+                    el.fill = self.fill;
+                }
+                book.put_element(page, &el);
+            }
+        }
+        self.commit(book, page);
+    }
+
+    pub fn delete_selection(&mut self, book: &mut Book, page: &str) {
+        if self.selection.is_empty() {
+            return;
+        }
+        let selection = std::mem::take(&mut self.selection);
+        for id in self.with_contents(&selection) {
+            book.delete_element(page, &id);
+        }
+        self.commit(book, page);
+    }
+
+    /// Limit a move so that nothing leaves the container it sits in.
+    fn confined_delta(&self, d: Vec2, ids: &[String]) -> Vec2 {
+        let mut lo = Vec2::splat(f32::NEG_INFINITY);
+        let mut hi = Vec2::splat(f32::INFINITY);
+        for el in &self.elements {
+            if !ids.contains(&el.id) || ids.contains(&el.parent) {
+                continue;
+            }
+            let Some(parent) = self.find(&el.parent) else { continue };
+            let (r, pr) = (el.rect(), parent.rect());
+            // Something larger than its container is pinned to the top left.
+            let (l, t) = (pr.left() - r.left(), pr.top() - r.top());
+            lo = lo.max(vec2(l, t));
+            hi = hi.min(vec2((pr.right() - r.right()).max(l), (pr.bottom() - r.bottom()).max(t)));
+        }
+        let hi = hi.max(lo);
+        vec2(d.x.clamp(lo.x, hi.x), d.y.clamp(lo.y, hi.y))
+    }
+
+    /// Resize, keeping the dragged corner inside the element's container.
+    fn resized_in(&self, orig: &Element, handle: usize, cur: Pos2) -> Element {
+        let cur = match self.find(&orig.parent) {
+            Some(parent) => parent.rect().clamp(cur),
+            None => cur,
+        };
+        resized(orig, handle, cur)
+    }
+
+    /// Where a container is on screen right now, including a drag in progress.
+    fn shown_rect(&self, el: &Element) -> Rect {
+        match &self.drag {
+            Drag::Move { start, cur, ids, .. } if ids.contains(&el.id) => {
+                el.rect().translate(*cur - *start)
+            }
+            Drag::Resize { handle, orig, cur } if orig.id == el.id => {
+                self.resized_in(orig, *handle, *cur).rect()
+            }
+            _ => el.rect(),
+        }
+    }
+
+    /// The screen area that the contents of `container` may paint in.
+    fn clip_of(&self, container: &str, view: View, mut clip: Rect) -> Rect {
+        let mut id = container;
+        for _ in 0..8 {
+            let Some(el) = self.find(id) else { break };
+            clip = clip.intersect(view.rect(self.shown_rect(el)));
+            id = &el.parent;
+        }
+        clip
+    }
+
+    /// `ids` plus everything inside any containers among them.
+    fn with_contents(&self, ids: &[String]) -> Vec<String> {
+        let mut out = ids.to_vec();
+        let mut i = 0;
+        while i < out.len() {
+            for el in &self.elements {
+                if el.parent == out[i] && !out.contains(&el.id) {
+                    out.push(el.id.clone());
+                }
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// The topmost container under the centre of `el`, ignoring `exclude`.
+    fn container_at(&self, el: &Element, exclude: &[String]) -> String {
+        let center = el.rect().center();
+        self.elements
+            .iter()
+            .rev()
+            .find(|c| {
+                c.kind.is_container()
+                    && c.id != el.id
+                    && !exclude.contains(&c.id)
+                    && c.rect().contains(center)
+            })
+            .map(|c| c.id.clone())
+            .unwrap_or_default()
+    }
+
+    /// Make sure everything inside a container is painted above it.
+    fn fix_stacking(&mut self, book: &mut Book, page: &str) {
+        let mut z: HashMap<String, f64> =
+            self.elements.iter().map(|e| (e.id.clone(), e.z)).collect();
+        let mut top = self.top_z();
+        let mut raised: Vec<String> = Vec::new();
+        for _ in 0..12 {
+            let mut changed = false;
+            for el in &self.elements {
+                let (Some(&parent_z), Some(&own_z)) = (z.get(&el.parent), z.get(&el.id)) else {
+                    continue;
+                };
+                if parent_z >= own_z {
+                    z.insert(el.id.clone(), top);
+                    top += 1.0;
+                    changed = true;
+                    if !raised.contains(&el.id) {
+                        raised.push(el.id.clone());
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if raised.is_empty() {
+            return;
+        }
+        for id in raised {
+            if let Some(mut el) = self.find(&id).cloned() {
+                el.z = z[&id];
+                book.put_element(page, &el);
+            }
+        }
+        self.commit(book, page);
+    }
+
+    fn duplicate_selection(&mut self, book: &mut Book, page: &str) {
+        let ids = self.with_contents(&self.selection);
+        let renamed: HashMap<String, String> =
+            ids.iter().map(|id| (id.clone(), new_id())).collect();
+        let mut z = self.top_z();
+        let mut copies = Vec::new();
+        // In paint order, so the copies stack the same way as the originals.
+        for el in self.elements.clone() {
+            let Some(copy_id) = renamed.get(&el.id) else { continue };
+            let mut copy = el;
+            let was_selected = self.selection.contains(&copy.id);
+            copy.id = copy_id.clone();
+            if let Some(parent) = renamed.get(&copy.parent) {
+                copy.parent = parent.clone();
+            }
+            copy.x += 16.0;
+            copy.y += 16.0;
+            copy.z = z;
+            z += 1.0;
+            book.put_element(page, &copy);
+            if was_selected {
+                copies.push(copy.id);
+            }
+        }
+        if !copies.is_empty() {
+            self.commit(book, page);
+            self.selection = copies;
+        }
+    }
+
+    fn restack(&mut self, book: &mut Book, page: &str, to_front: bool) {
+        let ids = if to_front {
+            self.with_contents(&self.selection)
+        } else {
+            self.selection.clone()
+        };
+        let mut z = if to_front {
+            self.top_z()
+        } else {
+            self.elements.first().map(|e| e.z).unwrap_or(0.0) - ids.len() as f64 - 1.0
+        };
+        for el in self.elements.clone() {
+            if ids.contains(&el.id) {
+                let mut el = el;
+                el.z = z;
+                z += 1.0;
+                book.put_element(page, &el);
+            }
+        }
+        self.commit(book, page);
+        self.fix_stacking(book, page);
+    }
+
+    fn styled(&self, kind: Kind) -> Element {
+        let mut el = Element::new(kind);
+        el.stroke = self.stroke;
+        el.width = self.width;
+        el.font = self.font;
+        el.z = self.top_z();
+        el.fill = match kind {
+            Kind::Note => Some(Color32::from_rgb(0xFF, 0xF2, 0xA8)),
+            Kind::Rect | Kind::Ellipse | Kind::Diamond => self.fill,
+            _ => None,
+        };
+        el.text = default_text(kind).to_owned();
+        el
+    }
+
+    /// The part of the screen the page was last drawn in.
+    pub fn screen_rect(&self) -> Rect {
+        self.last_rect
+    }
+
+    /// Place a widget dragged out of the palette, centred on a screen
+    /// position. Returns false when that is not over the page.
+    pub fn drop_widget(&mut self, book: &mut Book, page: &str, tool: Tool, screen: Pos2) -> bool {
+        let Some(kind) = tool.kind() else { return false };
+        if !self.last_rect.contains(screen) {
+            return false;
+        }
+        if self.cache_page != page {
+            self.sync(book, page);
+        }
+        let view = View { origin: self.last_rect.min.to_vec2() + self.pan, zoom: self.zoom };
+        let at = view.w(screen) - default_size(kind) / 2.0;
+        // A zero-sized drag makes create_shape use the default size.
+        self.create_shape(book, page, kind, at, at);
+        true
+    }
+
+    /// The size, on screen, a widget of this tool would be dropped at.
+    pub fn drop_size(&self, tool: Tool) -> Vec2 {
+        tool.kind().map_or(Vec2::ZERO, |kind| default_size(kind) * self.zoom)
+    }
+
+    /// The one selected element, if it is an interface widget.
+    pub fn selected_widget(&self) -> Option<&Element> {
+        match self.selection.as_slice() {
+            [only] => self.find(only).filter(|el| el.kind.is_widget()),
+            _ => None,
+        }
+    }
+
+    /// Store a changed copy of an element (from the properties panel).
+    pub fn update_element(&mut self, book: &mut Book, page: &str, el: &Element) {
+        book.put_element(page, el);
+        self.commit(book, page);
+    }
+
+    fn create_shape(&mut self, book: &mut Book, page: &str, kind: Kind, a: Pos2, b: Pos2) {
+        let mut el = self.styled(kind);
+        let d = b - a;
+        if kind.is_linear() {
+            let v = if d.length() < 4.0 { default_size(kind) } else { d };
+            el.x = a.x;
+            el.y = a.y;
+            el.w = v.x;
+            el.h = v.y;
+        } else {
+            let r = if d.x.abs() < 6.0 || d.y.abs() < 6.0 {
+                Rect::from_min_size(a, default_size(kind))
+            } else {
+                Rect::from_two_pos(a, b)
+            };
+            el.x = r.min.x;
+            el.y = r.min.y;
+            el.w = r.width();
+            el.h = r.height();
+        }
+        el.parent = self.container_at(&el, &[]);
+        book.put_element(page, &el);
+        self.commit(book, page);
+        self.selection = vec![el.id.clone()];
+        self.tool = Tool::Select;
+        if kind == Kind::Note {
+            self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true });
+        }
+    }
+
+    fn stroke_element(&self, pts: &[Pos2]) -> Element {
+        let bounds = Rect::from_points(pts);
+        let w = bounds.width().max(0.01);
+        let h = bounds.height().max(0.01);
+        let mut el = self.styled(Kind::Stroke);
+        el.x = bounds.min.x;
+        el.y = bounds.min.y;
+        el.w = w;
+        el.h = h;
+        el.points =
+            pts.iter().map(|p| [(p.x - bounds.min.x) / w, (p.y - bounds.min.y) / h]).collect();
+        el
+    }
+
+    fn create_stroke(&mut self, book: &mut Book, page: &str, mut pts: Vec<Pos2>) {
+        if pts.is_empty() {
+            return;
+        }
+        if pts.len() == 1 {
+            pts.push(pts[0] + vec2(0.5, 0.5));
+        }
+        let mut el = self.stroke_element(&pts);
+        el.parent = self.container_at(&el, &[]);
+        book.put_element(page, &el);
+        self.commit(book, page);
+    }
+
+    fn ghost(&self, kind: Kind, start: Pos2, cur: Pos2) -> Element {
+        let mut ghost = self.styled(kind);
+        ghost.id = "draft".to_owned();
+        if kind.is_linear() {
+            ghost.x = start.x;
+            ghost.y = start.y;
+            ghost.w = cur.x - start.x;
+            ghost.h = cur.y - start.y;
+        } else {
+            let r = Rect::from_two_pos(start, cur);
+            ghost.x = r.min.x;
+            ghost.y = r.min.y;
+            ghost.w = r.width();
+            ghost.h = r.height();
+        }
+        ghost
+    }
+
+    /// What is being drawn or dragged right now and not yet committed, so
+    /// collaborators can watch it happen.
+    pub fn draft(&self) -> Vec<Element> {
+        match &self.drag {
+            Drag::Draw(points) if points.len() >= 2 => {
+                let mut el = self.stroke_element(points);
+                el.id = "draft".to_owned();
+                vec![el]
+            }
+            Drag::Shape { start, cur } => {
+                self.tool.kind().map(|kind| self.ghost(kind, *start, *cur)).into_iter().collect()
+            }
+            Drag::Move { start, cur, ids, .. } if cur != start => self
+                .elements
+                .iter()
+                .filter(|el| ids.contains(&el.id))
+                .map(|el| {
+                    let mut moved = el.clone();
+                    moved.x += cur.x - start.x;
+                    moved.y += cur.y - start.y;
+                    moved
+                })
+                .collect(),
+            Drag::Resize { handle, orig, cur } => vec![self.resized_in(orig, *handle, *cur)],
+            _ => Vec::new(),
+        }
+    }
+
+    fn create_text(&mut self, book: &mut Book, page: &str, at: Pos2) {
+        let mut el = self.styled(Kind::Text);
+        let size = default_size(Kind::Text);
+        el.x = at.x;
+        el.y = at.y - self.font * 0.6;
+        el.w = size.x;
+        el.h = self.font * 1.4;
+        el.parent = self.container_at(&el, &[]);
+        book.put_element(page, &el);
+        self.commit(book, page);
+        self.selection = vec![el.id.clone()];
+        self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true });
+        self.tool = Tool::Select;
+    }
+
+    /// Put a picture on the page. Large pictures are scaled down first so a
+    /// book stays light enough to send to collaborators.
+    pub fn insert_image(
+        &mut self,
+        book: &mut Book,
+        page: &str,
+        bytes: Vec<u8>,
+        at: Pos2,
+    ) -> anyhow::Result<()> {
+        let img = image::load_from_memory(&bytes)?;
+        let (bytes, img) = if img.width().max(img.height()) > 2000 {
+            let small = img.thumbnail(2000, 2000);
+            let mut out = std::io::Cursor::new(Vec::new());
+            small.write_to(&mut out, image::ImageFormat::Png)?;
+            (out.into_inner(), small)
+        } else {
+            (bytes, img)
+        };
+        let (iw, ih) = (img.width() as f32, img.height() as f32);
+        let scale = (480.0 / iw.max(ih)).min(1.0);
+        let mut el = self.styled(Kind::Image);
+        el.w = iw * scale;
+        el.h = ih * scale;
+        el.x = at.x - el.w / 2.0;
+        el.y = at.y - el.h / 2.0;
+        el.blob = book.add_blob(bytes);
+        el.parent = self.container_at(&el, &[]);
+        book.put_element(page, &el);
+        self.commit(book, page);
+        self.selection = vec![el.id];
+        self.tool = Tool::Select;
+        Ok(())
+    }
+
+    fn texture(&mut self, ctx: &egui::Context, book: &Book, hash: &str) {
+        if self.textures.contains_key(hash) {
+            return;
+        }
+        let texture = book
+            .blob(hash)
+            .and_then(|bytes| image::load_from_memory(&bytes).ok())
+            .map(|img| {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                ctx.load_texture(format!("blob-{hash}"), color, egui::TextureOptions::LINEAR)
+            });
+        self.textures.insert(hash.to_owned(), texture);
+    }
+
+    fn finish_editing(&mut self, ui: &Ui, book: &mut Book, page: &str) {
+        let Some(edit) = self.editing.take() else { return };
+        let Some(mut el) = self.find(&edit.id).cloned() else { return };
+        if el.kind == Kind::Text {
+            if edit.buf.trim().is_empty() {
+                book.delete_element(page, &el.id);
+                self.selection.retain(|id| id != &el.id);
+            } else {
+                // Fit the box to the text that was typed.
+                let galley =
+                    ui.painter().layout(edit.buf.clone(), page_font(el.font), Color32::WHITE, el.w);
+                el.h = galley.size().y.max(el.font * 1.3);
+                el.text = edit.buf;
+                book.put_element(page, &el);
+            }
+        }
+        self.commit(book, page);
+    }
+
+    fn finish_drag(&mut self, book: &mut Book, page: &str, shift: bool) {
+        match std::mem::replace(&mut self.drag, Drag::None) {
+            Drag::None => {}
+            Drag::Draw(points) => self.create_stroke(book, page, points),
+            Drag::Shape { start, cur } => {
+                if let Some(kind) = self.tool.kind() {
+                    self.create_shape(book, page, kind, start, cur);
+                }
+            }
+            Drag::Move { start, cur, ids, free } => {
+                let d = cur - start;
+                if d != Vec2::ZERO {
+                    for id in &ids {
+                        if let Some(mut el) = self.find(id).cloned() {
+                            el.x += d.x;
+                            el.y += d.y;
+                            // Contents stay in their container. Only loose
+                            // elements, and ones pulled out with Alt, are
+                            // re-homed to whatever they were dropped on.
+                            let homeless = self.find(&el.parent).is_none();
+                            if !ids.contains(&el.parent) && (free || homeless) {
+                                el.parent = self.container_at(&el, &ids);
+                            }
+                            book.put_element(page, &el);
+                        }
+                    }
+                    self.commit(book, page);
+                    self.fix_stacking(book, page);
+                }
+            }
+            Drag::Resize { handle, orig, cur } => {
+                book.put_element(page, &self.resized_in(&orig, handle, cur));
+                self.commit(book, page);
+            }
+            Drag::Marquee { start, cur } => {
+                let area = Rect::from_two_pos(start, cur);
+                if !shift {
+                    self.selection.clear();
+                }
+                for el in &self.elements {
+                    if area.intersects(el.rect()) && !self.selection.contains(&el.id) {
+                        self.selection.push(el.id.clone());
+                    }
+                }
+            }
+            Drag::Erase { any } => {
+                if any {
+                    self.commit(book, page);
+                }
+            }
+        }
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
+        if !self.keys_enabled || self.editing.is_some() || ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let (del, undo, redo, dup, all, esc) = ctx.input(|i| {
+            let cmd = i.modifiers.command;
+            (
+                i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+                cmd && !i.modifiers.shift && i.key_pressed(Key::Z),
+                cmd && (i.key_pressed(Key::Y) || (i.modifiers.shift && i.key_pressed(Key::Z))),
+                cmd && i.key_pressed(Key::D),
+                cmd && i.key_pressed(Key::A),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if del {
+            self.delete_selection(book, page);
+        }
+        if undo {
+            book.undo();
+            self.sync(book, page);
+        }
+        if redo {
+            book.redo();
+            self.sync(book, page);
+        }
+        if dup {
+            self.duplicate_selection(book, page);
+        }
+        if all {
+            self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
+        }
+        if esc {
+            self.selection.clear();
+            self.tool = Tool::Select;
+        }
+        for action in self.keymap.pressed(ctx) {
+            match action {
+                Action::Tool(tool) => self.tool = tool,
+                Action::Delete => self.delete_selection(book, page),
+            }
+        }
+    }
+
+    /// Draw the page and handle all interaction with it.
+    /// Returns the pointer position in page coordinates while it is over the
+    /// canvas (used for presence).
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        book: &mut Book,
+        page: &str,
+        show_grid: bool,
+        show_minimap: bool,
+        cursors: &[RemoteCursor],
+        drafts: &[Element],
+    ) -> Option<Pos2> {
+        let p = pal(ui);
+        let ctx = ui.ctx().clone();
+        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = resp.rect;
+        self.last_rect = rect;
+
+        if self.cache_page != page {
+            self.selection.clear();
+            self.editing = None;
+            self.drag = Drag::None;
+        }
+        if self.cache_page != page || self.cache_rev != book.rev {
+            self.sync(book, page);
+            // Somebody else may have typed into the text being edited.
+            if let Some(edit) = &mut self.editing {
+                if let Some(el) = self.elements.iter().find(|e| e.id == edit.id) {
+                    edit.buf = el.text.clone();
+                }
+            }
+        }
+
+        // ---------------------------------------------------- zoom and pan
+        if resp.hovered() {
+            let (zoom_delta, scroll, pointer) =
+                ctx.input(|i| (i.zoom_delta(), i.smooth_scroll_delta, i.pointer.hover_pos()));
+            let zoom_delta = if self.wheel_zooms && zoom_delta == 1.0 {
+                (scroll.y * 0.004).exp()
+            } else {
+                zoom_delta
+            };
+            if zoom_delta != 1.0 {
+                if let Some(ptr) = pointer {
+                    let view = View { origin: rect.min.to_vec2() + self.pan, zoom: self.zoom };
+                    let anchor = view.w(ptr);
+                    self.zoom = (self.zoom * zoom_delta).clamp(0.1, 8.0);
+                    self.pan = (ptr - rect.min) - anchor.to_vec2() * self.zoom;
+                }
+            } else if scroll != Vec2::ZERO {
+                self.pan += scroll;
+            }
+        }
+        let (shift, space) = ctx.input(|i| (i.modifiers.shift, i.key_down(Key::Space)));
+        let space = space && self.editing.is_none() && !ctx.egui_wants_keyboard_input();
+        let panning = self.tool == Tool::Pan || space;
+        if resp.dragged_by(PointerButton::Middle)
+            || (panning && resp.dragged_by(PointerButton::Primary))
+        {
+            self.pan += resp.drag_delta();
+        }
+        let view = View { origin: rect.min.to_vec2() + self.pan, zoom: self.zoom };
+        let tol = 5.0 / self.zoom;
+
+        if resp.hovered() || resp.dragged() {
+            let hover = resp.hover_pos().map(|s| view.w(s));
+            ctx.set_cursor_icon(self.cursor_icon(&resp, panning, hover, tol));
+        }
+
+        // ----------------------------------------------------------- tools
+        let pointer_w = resp.interact_pointer_pos().map(|s| view.w(s));
+        if !panning {
+            if resp.drag_started_by(PointerButton::Primary) {
+                let origin = ctx.input(|i| i.pointer.press_origin());
+                if let Some(start) = origin.map(|s| view.w(s)).or(pointer_w) {
+                    self.drag = match self.tool {
+                        Tool::Select => self.begin_select_drag(start, tol, shift),
+                        Tool::Pen => Drag::Draw(vec![start]),
+                        Tool::Eraser => Drag::Erase { any: false },
+                        Tool::Text | Tool::Pan => Drag::None,
+                        _ => Drag::Shape { start, cur: start },
+                    };
+                }
+            }
+            if resp.dragged_by(PointerButton::Primary) {
+                if let Some(pw) = pointer_w {
+                    let mut erase = None;
+                    // Contents cannot be dragged out of their container
+                    // unless Alt is held.
+                    let alt = ctx.input(|i| i.modifiers.alt);
+                    let held = match &self.drag {
+                        Drag::Move { start, ids, .. } if !alt => {
+                            Some(*start + self.confined_delta(pw - *start, ids))
+                        }
+                        _ => None,
+                    };
+                    let pw = held.unwrap_or(pw);
+                    if let Drag::Move { free, .. } = &mut self.drag {
+                        *free = alt;
+                    }
+                    match &mut self.drag {
+                        Drag::Draw(points) => {
+                            // Take every pointer sample of this frame, not just
+                            // the last one, so fast strokes stay round.
+                            let mut samples: Vec<Pos2> = ctx.input(|i| {
+                                i.events
+                                    .iter()
+                                    .filter_map(|e| match e {
+                                        egui::Event::PointerMoved(s) => Some(view.w(*s)),
+                                        _ => None,
+                                    })
+                                    .collect()
+                            });
+                            if samples.is_empty() {
+                                samples.push(pw);
+                            }
+                            let min = 0.75 / self.zoom;
+                            for sample in samples {
+                                if points.last().is_none_or(|l| (sample - *l).length() >= min) {
+                                    points.push(sample);
+                                }
+                            }
+                        }
+                        Drag::Shape { cur, .. }
+                        | Drag::Move { cur, .. }
+                        | Drag::Resize { cur, .. }
+                        | Drag::Marquee { cur, .. } => *cur = pw,
+                        Drag::Erase { any } => {
+                            if let Some(id) =
+                                self.elements.iter().rev().find(|e| hit(e, pw, tol)).map(|e| e.id.clone())
+                            {
+                                *any = true;
+                                erase = Some(id);
+                            }
+                        }
+                        Drag::None => {}
+                    }
+                    if let Some(id) = erase {
+                        book.delete_element(page, &id);
+                        self.elements.retain(|e| e.id != id);
+                        self.selection.retain(|s| s != &id);
+                    }
+                }
+            }
+            if resp.drag_stopped() {
+                self.finish_drag(book, page, shift);
+            }
+
+            if resp.clicked() {
+                if let Some(at) = pointer_w {
+                    match self.tool {
+                        Tool::Select => match self.hit_test(at, tol) {
+                            Some(id) if shift => {
+                                if let Some(i) = self.selection.iter().position(|s| s == &id) {
+                                    self.selection.remove(i);
+                                } else {
+                                    self.selection.push(id);
+                                }
+                            }
+                            Some(id) => self.selection = vec![id],
+                            None => self.selection.clear(),
+                        },
+                        Tool::Text => self.create_text(book, page, at),
+                        Tool::Pen => self.create_stroke(book, page, vec![at]),
+                        Tool::Eraser => {
+                            if let Some(id) = self.hit_test(at, tol) {
+                                book.delete_element(page, &id);
+                                self.commit(book, page);
+                            }
+                        }
+                        Tool::Pan => {}
+                        tool => {
+                            if let Some(kind) = tool.kind() {
+                                self.create_shape(book, page, kind, at, at);
+                            }
+                        }
+                    }
+                }
+            }
+            if resp.double_clicked() && self.tool == Tool::Select {
+                if let Some(at) = pointer_w {
+                    if self.hit_test(at, tol).is_some_and(|id| {
+                        // Empty space inside a window or panel counts as page.
+                        self.find(&id).is_none_or(|el| {
+                            !el.kind.is_container() || at.y - el.rect().top() <= 26.0
+                        })
+                    }) {
+                        // The middle of a shape is a place to write; its edge
+                        // (or its label) is where the label is edited.
+                        if self.double_click_text && self.in_open_middle(ui, at, tol) {
+                            self.create_text(book, page, at);
+                        } else {
+                            self.start_editing_at(at, tol);
+                        }
+                    } else if self.double_click_text {
+                        self.create_text(book, page, at);
+                    }
+                }
+            }
+        }
+
+        // ---------------------------------------------------- context menu
+        if resp.secondary_clicked() {
+            if let Some(at) = resp.interact_pointer_pos().map(|s| view.w(s)) {
+                match self.hit_test(at, tol) {
+                    Some(id) if !self.selection.contains(&id) => self.selection = vec![id],
+                    Some(_) => {}
+                    None => self.selection.clear(),
+                }
+            }
+        }
+        let mut action = None;
+        if !self.selection.is_empty() {
+            let single_text = self.selection.len() == 1
+                && self.find(&self.selection[0]).is_some_and(|e| e.kind.has_text());
+            resp.context_menu(|ui| {
+                if single_text && ui.button("Edit text").clicked() {
+                    action = Some(MenuAction::EditText);
+                    ui.close();
+                }
+                if ui.button("Bring to front").clicked() {
+                    action = Some(MenuAction::Front);
+                    ui.close();
+                }
+                if ui.button("Send to back").clicked() {
+                    action = Some(MenuAction::Back);
+                    ui.close();
+                }
+                if ui.button("Duplicate").clicked() {
+                    action = Some(MenuAction::Duplicate);
+                    ui.close();
+                }
+                ui.separator();
+                let key = self.keymap.key_of(Action::Delete).map(|k| self.layout.label(k));
+                let hint = key.unwrap_or_else(|| "Del".to_owned());
+                if ui.add(egui::Button::new("Delete").shortcut_text(hint)).clicked() {
+                    action = Some(MenuAction::Delete);
+                    ui.close();
+                }
+            });
+        }
+        match action {
+            Some(MenuAction::Front) => self.restack(book, page, true),
+            Some(MenuAction::Back) => self.restack(book, page, false),
+            Some(MenuAction::Duplicate) => self.duplicate_selection(book, page),
+            Some(MenuAction::Delete) => self.delete_selection(book, page),
+            Some(MenuAction::EditText) => {
+                if let Some(el) = self.find(&self.selection[0]).cloned() {
+                    self.editing = Some(Editing { id: el.id, buf: el.text, focus: true });
+                }
+            }
+            None => {}
+        }
+
+        self.keyboard(&ctx, book, page);
+
+        // ------------------------------------------------- dropped pictures
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            if let Ok(bytes) = file.bytes() {
+                let at = ctx
+                    .pointer_latest_pos()
+                    .filter(|s| rect.contains(*s))
+                    .map(|s| view.w(s))
+                    .unwrap_or_else(|| self.view_center());
+                let _ = self.insert_image(book, page, bytes, at);
+            }
+        }
+
+        // ----------------------------------------------------------- paint
+        painter.rect_filled(rect, 0, p.canvas);
+        if show_grid {
+            paint_grid(&painter, rect, view, p);
+        }
+
+        let blobs: Vec<String> = self
+            .elements
+            .iter()
+            .filter(|e| e.kind == Kind::Image && !e.blob.is_empty())
+            .map(|e| e.blob.clone())
+            .collect();
+        for hash in blobs {
+            self.texture(&ctx, book, &hash);
+        }
+
+        let editing_id = self.editing.as_ref().map(|e| e.id.clone());
+        for el in &self.elements {
+            // Somebody else is dragging this one: their live copy is painted below.
+            if drafts.iter().any(|d| d.id == el.id) {
+                continue;
+            }
+            let selected = self.selection.contains(&el.id);
+            let shown: Cow<'_, Element> = match &self.drag {
+                Drag::Move { start, cur, ids, .. } if ids.contains(&el.id) => {
+                    let mut moved = el.clone();
+                    moved.x += cur.x - start.x;
+                    moved.y += cur.y - start.y;
+                    Cow::Owned(moved)
+                }
+                Drag::Resize { handle, orig, cur } if orig.id == el.id => {
+                    Cow::Owned(self.resized_in(orig, *handle, *cur))
+                }
+                _ => Cow::Borrowed(el),
+            };
+            // Contents are cut off at the edges of their container, except
+            // while being pulled out of it.
+            let escaping = matches!(&self.drag, Drag::Move { ids, free: true, .. }
+                if ids.contains(&el.id) && !ids.contains(&el.parent));
+            let clipped;
+            let painter = if escaping || el.parent.is_empty() {
+                &painter
+            } else {
+                clipped = painter.with_clip_rect(self.clip_of(&el.parent, view, painter.clip_rect()));
+                &clipped
+            };
+            let texture = self.textures.get(&shown.blob).and_then(|t| t.as_ref());
+            let skip_text = editing_id.as_deref() == Some(el.id.as_str());
+            paint_element(painter, view, &shown, p, skip_text, texture);
+            if selected {
+                paint_selection(painter, view, &shown, p, self.selection.len() == 1);
+            }
+        }
+
+        // Show which window or panel a dragged element would land in.
+        if let Drag::Move { start, cur, ids, free } = &self.drag {
+            if cur != start {
+                let first = self.selection.first().and_then(|id| self.find(id));
+                if let Some(first) = first.filter(|f| *free || self.find(&f.parent).is_none()) {
+                    let mut moved = first.clone();
+                    moved.x += cur.x - start.x;
+                    moved.y += cur.y - start.y;
+                    let target = self.container_at(&moved, ids);
+                    if let Some(container) = self.find(&target) {
+                        painter.rect_stroke(
+                            view.rect(container.rect()).expand(2.0),
+                            4,
+                            Stroke::new(2.0, p.accent),
+                            StrokeKind::Outside,
+                        );
+                    }
+                }
+            }
+        }
+
+        for draft in drafts {
+            let texture = self.textures.get(&draft.blob).and_then(|t| t.as_ref());
+            let painter = painter.with_clip_rect(self.clip_of(&draft.parent, view, painter.clip_rect()));
+            paint_element(&painter, view, draft, p, false, texture);
+        }
+
+        match &self.drag {
+            Drag::Draw(points) => {
+                let pts: Vec<Pos2> = points.iter().map(|w| view.s(*w)).collect();
+                let pts = smooth(&pts);
+                let color = adapt(self.stroke, p.dark);
+                painter.add(Shape::line(pts, Stroke::new((self.width * view.zoom).max(0.5), color)));
+            }
+            Drag::Shape { start, cur } => {
+                if let Some(kind) = self.tool.kind() {
+                    let ghost = self.ghost(kind, *start, *cur);
+                    paint_element(&painter, view, &ghost, p, false, None);
+                }
+            }
+            Drag::Marquee { start, cur } => {
+                let r = view.rect(Rect::from_two_pos(*start, *cur));
+                painter.rect(
+                    r,
+                    0,
+                    p.accent.gamma_multiply(0.15),
+                    Stroke::new(1.0, p.accent),
+                    StrokeKind::Inside,
+                );
+            }
+            _ => {}
+        }
+
+        for cursor in cursors {
+            paint_cursor(&painter, view.s(cursor.pos), &cursor.name, cursor.color);
+        }
+        if show_minimap {
+            self.minimap(ui, rect, view, p);
+        }
+
+        // ----------------------------------------------------- text editor
+        let mut done = false;
+        if let Some(edit) = &mut self.editing {
+            match self.elements.iter().find(|e| e.id == edit.id) {
+                None => done = true,
+                Some(el) => {
+                    let r = view.rect(el.rect());
+                    let size = (el.font * view.zoom).clamp(4.0, 300.0);
+                    let (area, align, color) = match el.kind {
+                        Kind::Text => {
+                            let min = vec2(60.0, size * 1.3);
+                            (Rect::from_min_size(r.min, r.size().max(min)), Align2::LEFT_TOP, adapt(el.stroke, p.dark))
+                        }
+                        Kind::Note => {
+                            (r.shrink(8.0 * view.zoom), Align2::LEFT_TOP, Color32::from_rgb(0x2B, 0x2B, 0x2B))
+                        }
+                        Kind::UiWindow => {
+                            let bar = Rect::from_min_size(r.min, vec2(r.width(), 24.0 * view.zoom));
+                            (bar.shrink2(vec2(8.0 * view.zoom, 2.0)), Align2::LEFT_TOP, p.title_text)
+                        }
+                        Kind::UiInput | Kind::UiDropdown => {
+                            (r.shrink2(vec2(8.0 * view.zoom, 0.0)), Align2::LEFT_CENTER, p.text)
+                        }
+                        Kind::UiCheck | Kind::UiRadio | Kind::UiToggle => {
+                            let lead = if el.kind == Kind::UiToggle { 36.0 } else { 20.0 };
+                            let min = pos2(r.left() + lead * view.zoom, r.top());
+                            (Rect::from_min_max(min, r.max), Align2::LEFT_CENTER, p.text)
+                        }
+                        Kind::UiPanel | Kind::UiTabs => {
+                            let min = r.min + vec2(8.0, 4.0) * view.zoom;
+                            let size = vec2((r.width() - 16.0 * view.zoom).max(20.0), 18.0 * view.zoom);
+                            (Rect::from_min_size(min, size), Align2::LEFT_TOP, p.text)
+                        }
+                        Kind::UiButton => (r, Align2::CENTER_CENTER, p.text),
+                        _ => (r.shrink(4.0), Align2::CENTER_CENTER, adapt(el.stroke, p.dark)),
+                    };
+                    // Widget labels are drawn at a fixed interface size.
+                    let size = if el.kind.as_str().starts_with("ui-") {
+                        (13.0 * view.zoom).clamp(4.0, 300.0)
+                    } else {
+                        size
+                    };
+                    let editor = TextEdit::multiline(&mut edit.buf)
+                        .id(Id::unique(("flyleaf-text", &edit.id)))
+                        .frame(egui::Frame::NONE)
+                        .font(page_font(size))
+                        .text_color(color)
+                        .align(align)
+                        .desired_rows(1)
+                        .desired_width(area.width());
+                    let te = ui
+                        .scope_builder(UiBuilder::new().max_rect(area), |ui| ui.add(editor))
+                        .inner;
+                    if edit.focus {
+                        te.request_focus();
+                        edit.focus = false;
+                    } else if te.lost_focus() {
+                        done = true;
+                    }
+                    if te.changed() {
+                        book.set_text(page, &edit.id, &edit.buf);
+                        book.commit();
+                    }
+                }
+            }
+        }
+        if done {
+            self.finish_editing(ui, book, page);
+        }
+
+        resp.hover_pos().map(|s| view.w(s))
+    }
+
+    /// The pointer shape that says what a press here would do, or what the
+    /// drag in progress is doing.
+    fn cursor_icon(
+        &self,
+        resp: &egui::Response,
+        panning: bool,
+        hover: Option<Pos2>,
+        tol: f32,
+    ) -> CursorIcon {
+        let corner = |el: &Element, handle: usize| {
+            if el.kind.is_linear() {
+                CursorIcon::Crosshair
+            } else if handle % 2 == 0 {
+                CursorIcon::ResizeNwSe
+            } else {
+                CursorIcon::ResizeNeSw
+            }
+        };
+        if resp.dragged_by(PointerButton::Middle) || (panning && resp.dragged()) {
+            return CursorIcon::Grabbing;
+        }
+        if panning {
+            return CursorIcon::Grab;
+        }
+        match &self.drag {
+            Drag::Resize { handle, orig, .. } => return corner(orig, *handle),
+            Drag::Move { .. } => return CursorIcon::Move,
+            Drag::Marquee { .. } | Drag::Shape { .. } | Drag::Draw(_) => return CursorIcon::Crosshair,
+            Drag::Erase { .. } => return CursorIcon::NotAllowed,
+            Drag::None => {}
+        }
+        let over = hover.and_then(|at| self.hit_test(at, tol));
+        match self.tool {
+            Tool::Select => {
+                if let (Some(at), [only]) = (hover, self.selection.as_slice()) {
+                    if let Some(el) = self.find(only) {
+                        let grab = tol * 1.6;
+                        if let Some(handle) =
+                            handles(el).iter().position(|h| (*h - at).length() <= grab)
+                        {
+                            return corner(el, handle);
+                        }
+                    }
+                }
+                match over {
+                    Some(id) if self.selection.contains(&id) => CursorIcon::Move,
+                    Some(_) => CursorIcon::PointingHand,
+                    None => CursorIcon::Default,
+                }
+            }
+            Tool::Text => CursorIcon::Text,
+            // The eraser shows when it is over something it would remove.
+            Tool::Eraser if over.is_some() => CursorIcon::NotAllowed,
+            Tool::Pan => CursorIcon::Grab,
+            _ => CursorIcon::Crosshair,
+        }
+    }
+
+    fn begin_select_drag(&mut self, start: Pos2, tol: f32, shift: bool) -> Drag {
+        if self.selection.len() == 1 {
+            if let Some(el) = self.find(&self.selection[0]) {
+                let grab = tol * 1.6;
+                if let Some(handle) =
+                    handles(el).iter().position(|h| (*h - start).length() <= grab)
+                {
+                    return Drag::Resize { handle, orig: el.clone(), cur: start };
+                }
+            }
+        }
+        match self.hit_test(start, tol) {
+            Some(id) => {
+                if !self.selection.contains(&id) {
+                    if shift {
+                        self.selection.push(id);
+                    } else {
+                        self.selection = vec![id];
+                    }
+                }
+                let ids = self.with_contents(&self.selection);
+                Drag::Move { start, cur: start, ids, free: false }
+            }
+            None => Drag::Marquee { start, cur: start },
+        }
+    }
+
+    /// Whether `at` is inside a plain shape, away from its edge and label.
+    fn in_open_middle(&self, ui: &Ui, at: Pos2, tol: f32) -> bool {
+        let Some(el) = self.hit_test(at, tol).and_then(|id| self.find(&id).cloned()) else {
+            return false;
+        };
+        let r = el.rect();
+        let edge = (tol + 6.0 / self.zoom).min(r.width().min(r.height()) * 0.25);
+        let d = at - r.center();
+        let half = r.size() / 2.0 - Vec2::splat(edge);
+        if half.x <= 0.0 || half.y <= 0.0 {
+            return false;
+        }
+        let inside = match el.kind {
+            Kind::Rect => d.x.abs() < half.x && d.y.abs() < half.y,
+            Kind::Ellipse => (d.x / half.x).powi(2) + (d.y / half.y).powi(2) < 1.0,
+            Kind::Diamond => d.x.abs() / half.x + d.y.abs() / half.y < 1.0,
+            _ => return false,
+        };
+        if !inside || el.text.trim().is_empty() {
+            return inside;
+        }
+        let label = ui.painter().layout(
+            el.text.clone(),
+            page_font(el.font),
+            Color32::WHITE,
+            (r.width() - 8.0).max(10.0),
+        );
+        !Rect::from_center_size(r.center(), label.size()).expand(6.0).contains(at)
+    }
+
+    fn start_editing_at(&mut self, at: Pos2, tol: f32) {
+        if let Some(id) = self.hit_test(at, tol) {
+            if let Some(el) = self.find(&id).cloned() {
+                if el.kind.has_text() {
+                    self.selection = vec![id];
+                    self.editing = Some(Editing { id: el.id, buf: el.text, focus: true });
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------- painting
+
+fn paint_grid(painter: &Painter, rect: Rect, view: View, p: &Palette) {
+    let mut step = 24.0 * view.zoom;
+    while step < 12.0 {
+        step *= 2.0;
+    }
+    let stroke = Stroke::new(1.0, p.grid);
+    let mut x = rect.left() + (view.origin.x - rect.left()).rem_euclid(step);
+    while x < rect.right() {
+        painter.vline(x, rect.y_range(), stroke);
+        x += step;
+    }
+    let mut y = rect.top() + (view.origin.y - rect.top()).rem_euclid(step);
+    while y < rect.bottom() {
+        painter.hline(rect.x_range(), y, stroke);
+        y += step;
+    }
+}
+
+/// Corner radius for a shape: generous, but in proportion on small ones.
+pub fn corner(r: Rect) -> f32 {
+    (r.width().min(r.height()) * 0.2).min(14.0)
+}
+
+/// A convex polygon with its corners rounded off. `radius` is how far along
+/// each side the rounding starts.
+pub fn rounded_polygon(corners: &[Pos2], radius: f32) -> Vec<Pos2> {
+    let n = corners.len();
+    let mut out = Vec::with_capacity(n * 7);
+    for i in 0..n {
+        let (prev, at, next) = (corners[(i + n - 1) % n], corners[i], corners[(i + 1) % n]);
+        let (to_prev, to_next) = (prev - at, next - at);
+        let cut = radius.min(to_prev.length() * 0.4).min(to_next.length() * 0.4);
+        if cut < 0.5 {
+            out.push(at);
+            continue;
+        }
+        let a = at + to_prev.normalized() * cut;
+        let b = at + to_next.normalized() * cut;
+        for step in 0..=6 {
+            let t = step as f32 / 6.0;
+            out.push(a.lerp(at, t).lerp(at.lerp(b, t), t));
+        }
+    }
+    out
+}
+
+fn paint_label(painter: &Painter, area: Rect, text: &str, size: f32, color: Color32, centered: bool) {
+    if text.is_empty() || size < 3.0 {
+        return;
+    }
+    let galley = painter.layout(text.to_owned(), page_font(size), color, area.width().max(10.0));
+    let pos = if centered {
+        area.center() - galley.size() / 2.0
+    } else {
+        pos2(area.left(), area.center().y - galley.size().y / 2.0)
+    };
+    painter.with_clip_rect(area.expand(2.0).intersect(painter.clip_rect())).galley(pos, galley, color);
+}
+
+fn paint_element(
+    painter: &Painter,
+    view: View,
+    el: &Element,
+    p: &Palette,
+    skip_text: bool,
+    texture: Option<&TextureHandle>,
+) {
+    let r = view.rect(el.rect());
+    if !painter.clip_rect().intersects(r.expand(el.width * view.zoom + 12.0)) {
+        return;
+    }
+    let zoom = view.zoom;
+    let ink = adapt(el.stroke, p.dark);
+    let fill = el.fill.map(|c| adapt(c, p.dark));
+    let line = Stroke::new((el.width * zoom).max(0.5), ink);
+    let size = (el.font * zoom).clamp(1.0, 300.0);
+    let text = if skip_text { "" } else { el.text.as_str() };
+
+    match el.kind {
+        Kind::Rect => {
+            let round = corner(el.rect()) * zoom;
+            painter.rect(r, round, fill.unwrap_or(Color32::TRANSPARENT), line, StrokeKind::Middle);
+            paint_label(painter, r.shrink(4.0), text, size, ink, true);
+        }
+        Kind::Ellipse => {
+            if let Some(fill) = fill {
+                painter.add(Shape::ellipse_filled(r.center(), r.size() / 2.0, fill));
+            }
+            painter.add(Shape::ellipse_stroke(r.center(), r.size() / 2.0, line));
+            paint_label(painter, r.shrink(4.0), text, size, ink, true);
+        }
+        Kind::Diamond => {
+            let pts = rounded_polygon(
+                &[r.center_top(), r.right_center(), r.center_bottom(), r.left_center()],
+                corner(el.rect()) * zoom,
+            );
+            painter.add(Shape::convex_polygon(pts, fill.unwrap_or(Color32::TRANSPARENT), line));
+            paint_label(painter, r.shrink(4.0), text, size, ink, true);
+        }
+        Kind::Line | Kind::Arrow => {
+            let a = view.s(pos2(el.x, el.y));
+            let b = view.s(pos2(el.x + el.w, el.y + el.h));
+            painter.line_segment([a, b], line);
+            if el.kind == Kind::Arrow && (b - a).length() > 1.0 {
+                let dir = (b - a).normalized();
+                let len = (9.0 + el.width * 2.5) * zoom;
+                let (sin, cos) = 0.45_f32.sin_cos();
+                for s in [sin, -sin] {
+                    let wing = vec2(dir.x * cos - dir.y * s, dir.x * s + dir.y * cos);
+                    painter.line_segment([b, b - wing * len], line);
+                }
+            }
+        }
+        Kind::Stroke => {
+            let pts: Vec<Pos2> = stroke_points(el).into_iter().map(|w| view.s(w)).collect();
+            if pts.len() >= 2 {
+                painter.add(Shape::line(smooth(&pts), line));
+            }
+        }
+        Kind::Text => {
+            if !text.is_empty() && size >= 3.0 {
+                let galley = painter.layout(text.to_owned(), page_font(size), ink, r.width().max(10.0));
+                painter.galley(r.min, galley, ink);
+            }
+        }
+        Kind::Note => {
+            let paper = el.fill.unwrap_or(Color32::from_rgb(0xFF, 0xF2, 0xA8));
+            let round = 8.0 * zoom;
+            painter.rect_filled(r.translate(vec2(2.0, 3.0) * zoom), round, Color32::from_black_alpha(40));
+            painter.rect_filled(r, round, paper);
+            let pad = r.shrink(8.0 * zoom);
+            if !text.is_empty() && size >= 3.0 {
+                let dark_ink = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+                let galley =
+                    painter.layout(text.to_owned(), page_font(size), dark_ink, pad.width().max(10.0));
+                painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, dark_ink);
+            }
+        }
+        Kind::Image => match texture {
+            Some(texture) => {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                painter.image(texture.id(), r, uv, Color32::WHITE);
+            }
+            None => {
+                painter.rect(r, 0, p.panel, Stroke::new(1.0, p.border_soft), StrokeKind::Inside);
+                painter.text(r.center(), Align2::CENTER_CENTER, "image", font(12.0), p.text_weak);
+            }
+        },
+        Kind::UiWindow => {
+            let bar_h = (24.0 * zoom).min(r.height());
+            let (bar, _) = r.split_top_bottom_at_y(r.top() + bar_h);
+            let round = (10.0 * zoom).min(bar_h * 0.5);
+            painter.rect_filled(r, round, fill.unwrap_or(p.window));
+            let top = CornerRadius { nw: round as u8, ne: round as u8, sw: 0, se: 0 };
+            painter.rect_filled(bar, top, p.title_top);
+            // The gradient starts below the rounded corners, which it cannot follow.
+            let straight = Rect::from_min_max(pos2(bar.left(), bar.top() + round), bar.max);
+            theme::paint_band(painter, straight, p.title_top, p.title_bot, p.border);
+            painter.rect_stroke(r, round, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            let x = Rect::from_center_size(
+                pos2(bar.right() - 14.0 * zoom, bar.center().y),
+                Vec2::splat(10.0 * zoom),
+            );
+            painter.rect_filled(x, 4.0 * zoom, Color32::from_rgb(0xD8, 0x4A, 0x38));
+            let title = bar.shrink2(vec2(8.0 * zoom, 0.0));
+            paint_label(painter, title, text, 13.0 * zoom, p.title_text, false);
+        }
+        Kind::UiButton => {
+            theme::paint_soft_glass(painter, r, 8.0 * zoom, &p.btn);
+            paint_label(painter, r, text, 13.0 * zoom, p.text, true);
+        }
+        Kind::UiInput => {
+            painter.rect(r, 7.0 * zoom, p.input_bg, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            paint_label(painter, r.shrink2(vec2(6.0 * zoom, 0.0)), text, 13.0 * zoom, p.text, false);
+        }
+        Kind::UiCheck => {
+            let side = (14.0 * zoom).min(r.height());
+            let boxr = Rect::from_min_size(pos2(r.left(), r.center().y - side / 2.0), Vec2::splat(side));
+            painter.rect(boxr, 4.0 * zoom, p.input_bg, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            let tick = Stroke::new(1.6 * zoom, p.accent);
+            let at = |x: f32, y: f32| pos2(boxr.left() + x * side, boxr.top() + y * side);
+            if el.value >= 0.5 {
+                painter.line_segment([at(0.22, 0.52), at(0.42, 0.74)], tick);
+                painter.line_segment([at(0.42, 0.74), at(0.8, 0.26)], tick);
+            }
+            let label = Rect::from_min_max(pos2(boxr.right() + 6.0 * zoom, r.top()), r.max);
+            paint_label(painter, label, text, 13.0 * zoom, p.text, false);
+        }
+        Kind::UiRadio => {
+            let side = (14.0 * zoom).min(r.height());
+            let c = pos2(r.left() + side / 2.0, r.center().y);
+            painter.circle(c, side / 2.0, p.input_bg, Stroke::new(1.0, p.border));
+            if el.value >= 0.5 {
+                painter.circle_filled(c, side * 0.25, p.accent);
+            }
+            let label = Rect::from_min_max(pos2(r.left() + side + 6.0 * zoom, r.top()), r.max);
+            paint_label(painter, label, text, 13.0 * zoom, p.text, false);
+        }
+        Kind::UiToggle => {
+            let h = (16.0 * zoom).min(r.height());
+            let pill = Rect::from_min_size(pos2(r.left(), r.center().y - h / 2.0), vec2(h * 1.9, h));
+            let on = el.value >= 0.5;
+            painter.rect_filled(pill, h / 2.0, if on { p.accent } else { p.border });
+            let x = if on { pill.right() - h / 2.0 } else { pill.left() + h / 2.0 };
+            let knob = pos2(x, pill.center().y);
+            painter.circle_filled(knob, h * 0.36, Color32::WHITE);
+            let label = Rect::from_min_max(pos2(pill.right() + 6.0 * zoom, r.top()), r.max);
+            paint_label(painter, label, text, 13.0 * zoom, p.text, false);
+        }
+        Kind::UiDropdown => {
+            theme::paint_soft_glass(painter, r, 8.0 * zoom, &p.btn);
+            let arrow_w = (22.0 * zoom).min(r.width());
+            let label = Rect::from_min_max(r.min + vec2(8.0 * zoom, 0.0), r.max - vec2(arrow_w, 0.0));
+            paint_label(painter, label, text, 13.0 * zoom, p.text, false);
+            let c = pos2(r.right() - arrow_w / 2.0, r.center().y);
+            let d = 3.5 * zoom;
+            let tri = vec![c + vec2(-d, -d * 0.5), c + vec2(d, -d * 0.5), c + vec2(0.0, d * 0.7)];
+            painter.add(Shape::convex_polygon(tri, p.text, Stroke::NONE));
+        }
+        Kind::UiSlider => {
+            let y = r.center().y;
+            let knob = pos2(r.left() + r.width() * el.value.clamp(0.0, 1.0), y);
+            let track = Stroke::new(3.0 * zoom, p.border_soft);
+            painter.line_segment([pos2(r.left(), y), pos2(r.right(), y)], track);
+            painter.line_segment([pos2(r.left(), y), knob], Stroke::new(3.0 * zoom, p.accent));
+            let radius = (7.0 * zoom).min(r.height() / 2.0);
+            painter.circle(knob, radius, p.btn.top0, Stroke::new(1.0, p.btn.border));
+        }
+        Kind::UiProgress => {
+            let round = (8.0 * zoom).min(r.height() / 2.0);
+            painter.rect(r, round, p.input_bg, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            let mut done = r.shrink(1.5);
+            done.max.x = done.min.x + done.width() * el.value.clamp(0.0, 1.0);
+            painter.rect_filled(done, (round - 1.5).max(0.0), p.accent);
+        }
+        Kind::UiPanel => {
+            let body = fill.unwrap_or(p.panel);
+            painter.rect(r, 10.0 * zoom, body, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            let title = Rect::from_min_size(
+                r.min + vec2(8.0, 4.0) * zoom,
+                vec2((r.width() - 16.0 * zoom).max(1.0), 16.0 * zoom),
+            );
+            paint_label(painter, title, text, 12.0 * zoom, p.text_weak, false);
+        }
+        Kind::UiTabs => {
+            let bar_h = (26.0 * zoom).min(r.height());
+            let page = fill.unwrap_or(p.window);
+            let body = Rect::from_min_max(pos2(r.left(), r.top() + bar_h), r.max);
+            let round = (8.0 * zoom) as u8;
+            let below = CornerRadius { nw: 0, ne: round, sw: round, se: round };
+            painter.rect(body, below, page, Stroke::new(1.0, p.border), StrokeKind::Inside);
+            let mut x = r.left();
+            let size = 13.0 * zoom;
+            let tabs = text.split(',').map(str::trim).filter(|t| !t.is_empty());
+            let chosen = el.value.round().max(0.0) as usize;
+            for (i, tab) in tabs.enumerate() {
+                if size < 3.0 {
+                    break;
+                }
+                let galley = painter.layout_no_wrap(tab.to_owned(), page_font(size), p.text);
+                let w = galley.size().x + 20.0 * zoom;
+                if x + w > r.right() {
+                    break;
+                }
+                // The selected tab is taller and page-coloured.
+                let drop = if i == chosen { 0.0 } else { 3.0 * zoom };
+                let tab_rect = Rect::from_min_max(pos2(x, r.top() + drop), pos2(x + w, r.top() + bar_h + 1.0));
+                let color = if i == chosen { page } else { p.band_bot };
+                let above = CornerRadius { nw: round, ne: round, sw: 0, se: 0 };
+                painter.rect(tab_rect, above, color, Stroke::new(1.0, p.border), StrokeKind::Inside);
+                painter.galley(tab_rect.center() - galley.size() / 2.0, galley, p.text);
+                x += w - 1.0;
+            }
+        }
+    }
+    if el.disabled && el.kind.is_widget() {
+        // Greyed out: wash the widget towards the paper colour.
+        painter.rect_filled(r, 8.0 * zoom, p.canvas.gamma_multiply(0.6));
+    }
+}
+
+/// Paint a small sample of a widget, for the palette.
+pub fn widget_preview(painter: &Painter, area: Rect, tool: Tool, p: &Palette) {
+    let Some(kind) = tool.kind() else { return };
+    let mut el = Element::new(kind);
+    el.text = default_text(kind).to_owned();
+    let size = default_size(kind);
+    let zoom = (area.width() / size.x).min(area.height() / size.y).min(1.0);
+    el.w = size.x;
+    el.h = size.y;
+    let shown = size * zoom;
+    let view = View { origin: (area.center() - shown / 2.0).to_vec2(), zoom };
+    paint_element(&painter.with_clip_rect(area.intersect(painter.clip_rect())), view, &el, p, false, None);
+}
+
+fn default_text(kind: Kind) -> &'static str {
+    match kind {
+        Kind::UiWindow => "Window",
+        Kind::UiButton => "Button",
+        Kind::UiCheck => "Checkbox",
+        Kind::UiRadio => "Option",
+        Kind::UiToggle => "Setting",
+        Kind::UiDropdown => "Choose…",
+        Kind::UiTabs => "Tab 1, Tab 2, Tab 3",
+        _ => "",
+    }
+}
+
+fn paint_selection(painter: &Painter, view: View, el: &Element, p: &Palette, with_handles: bool) {
+    let stroke = Stroke::new(1.0, p.accent);
+    if !el.kind.is_linear() {
+        painter.rect_stroke(view.rect(el.rect()).expand(3.0), 0, stroke, StrokeKind::Outside);
+    }
+    if with_handles || el.kind.is_linear() {
+        for h in handles(el) {
+            let r = Rect::from_center_size(view.s(h), Vec2::splat(8.0));
+            painter.rect(r, 1, Color32::WHITE, stroke, StrokeKind::Inside);
+        }
+    }
+}
+
+fn paint_cursor(painter: &Painter, at: Pos2, name: &str, color: Color32) {
+    let pts = vec![at, at + vec2(0.0, 16.0), at + vec2(4.5, 12.0), at + vec2(11.5, 12.0)];
+    painter.add(Shape::convex_polygon(pts, color, Stroke::new(1.0, Color32::WHITE)));
+    let galley = painter.layout_no_wrap(name.to_owned(), font(11.0), Color32::WHITE);
+    let tag = Rect::from_min_size(at + vec2(12.0, 14.0), galley.size() + vec2(8.0, 4.0));
+    painter.rect_filled(tag, 3, color);
+    painter.galley(tag.min + vec2(4.0, 2.0), galley, Color32::WHITE);
+}
+
+/// Round off a polyline (in screen space) with a Catmull-Rom spline. Only
+/// segments long enough to look angular get extra points, so this costs
+/// nothing in storage and little at paint time.
+fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
+    if pts.len() < 3 {
+        return pts.to_vec();
+    }
+    let mut out = Vec::with_capacity(pts.len() * 2);
+    out.push(pts[0]);
+    let last = pts.len() - 1;
+    for i in 0..last {
+        let p0 = pts[i.saturating_sub(1)].to_vec2();
+        let p1 = pts[i].to_vec2();
+        let p2 = pts[i + 1].to_vec2();
+        let p3 = pts[(i + 2).min(last)].to_vec2();
+        let steps = (((p2 - p1).length() / 4.0) as usize).clamp(1, 8);
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            let (t2, t3) = (t * t, t * t * t);
+            let v = (p1 * 2.0
+                + (p2 - p0) * t
+                + (p0 * 2.0 - p1 * 5.0 + p2 * 4.0 - p3) * t2
+                + (p1 * 3.0 - p0 - p2 * 3.0 + p3) * t3)
+                * 0.5;
+            out.push(v.to_pos2());
+        }
+    }
+    out
+}
+
+impl Canvas {
+    /// Overview of the whole page in the corner. Click or drag in it to move
+    /// the view.
+    fn minimap(&mut self, ui: &mut Ui, canvas: Rect, view: View, p: &Palette) {
+        let size = vec2(180.0, 120.0);
+        if canvas.width() < size.x * 2.0 || canvas.height() < size.y * 2.0 {
+            return;
+        }
+        let frame = Rect::from_min_size(canvas.right_bottom() - size - vec2(12.0, 12.0), size);
+        let response = ui.interact(frame, ui.scope_id().with("minimap"), Sense::click_and_drag());
+
+        let visible = Rect::from_min_max(view.w(canvas.min), view.w(canvas.max));
+        let mut bounds = visible;
+        for el in &self.elements {
+            bounds = bounds.union(el.rect());
+        }
+        let bounds = bounds.expand(24.0);
+        let inner = frame.shrink(4.0);
+        let scale = (inner.width() / bounds.width()).min(inner.height() / bounds.height());
+        let map = View {
+            origin: inner.center().to_vec2() - bounds.center().to_vec2() * scale,
+            zoom: scale,
+        };
+
+        let painter = ui.painter().with_clip_rect(frame);
+        painter.rect(frame, 3, p.window, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        for el in &self.elements {
+            let ink = adapt(el.stroke, p.dark);
+            match el.kind {
+                Kind::Line | Kind::Arrow => {
+                    let a = map.s(pos2(el.x, el.y));
+                    let b = map.s(pos2(el.x + el.w, el.y + el.h));
+                    painter.line_segment([a, b], Stroke::new(1.0, ink));
+                }
+                Kind::Stroke => {
+                    let every = (el.points.len() / 24).max(1);
+                    let pts: Vec<Pos2> =
+                        stroke_points(el).into_iter().step_by(every).map(|w| map.s(w)).collect();
+                    painter.add(Shape::line(pts, Stroke::new(1.0, ink)));
+                }
+                _ => {
+                    let r = map.rect(el.rect());
+                    let fill = el.fill.map(|c| adapt(c, p.dark)).unwrap_or(p.border_soft);
+                    painter.rect_filled(r, 0, fill);
+                }
+            }
+        }
+        let window = map.rect(visible);
+        painter.rect(
+            window,
+            1,
+            p.accent.gamma_multiply(0.12),
+            Stroke::new(1.5, p.accent),
+            StrokeKind::Inside,
+        );
+
+        if response.hovered() {
+            ui.ctx().set_cursor_icon(if response.dragged() {
+                CursorIcon::Grabbing
+            } else {
+                CursorIcon::PointingHand
+            });
+        }
+        if response.clicked() || response.dragged() {
+            if let Some(at) = response.interact_pointer_pos() {
+                let target = map.w(at);
+                self.pan = canvas.size() / 2.0 - target.to_vec2() * self.zoom;
+            }
+        }
+    }
+}

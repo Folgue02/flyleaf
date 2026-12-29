@@ -1,0 +1,4 @@
+/target
+/packaging/windows/out
+/packaging/macos/out
+/packaging/linux/out

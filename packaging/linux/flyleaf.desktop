@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Flyleaf
+GenericName=Whiteboard
+Comment=Collaborative, serverless whiteboard books
+Exec=flyleaf
+Icon=flyleaf
+Terminal=false
+Categories=Graphics;2DGraphics;
+Keywords=sketch;diagram;notes;draw;canvas;
+StartupNotify=true
+StartupWMClass=flyleaf

@@ -1,0 +1,60 @@
+//! Flyleaf: collaborative, serverless whiteboard books.
+//!
+//! Module map:
+//! - `book`     the CRDT document (chapters, pages, elements, versions) and storage
+//! - `canvas`   the page surface: painting, tools, selection, text editing
+//! - `editor`   the editor screen around the canvas (outline, tools, chat)
+//! - `render`   pictures of pages, drawn without a window
+//! - `mcp`      `flyleaf mcp`: lets AI assistants read books
+//! - `assistants` one-click connection to assistant apps
+//! - `export`   Markdown export of pages, sections and books
+//! - `app`      screen routing (library / editor) and dialogs
+//! - `library`  folders for the books on this computer
+//! - `keys`     tool shortcuts and keyboard layouts
+//! - `net`      peer-to-peer sessions over iroh
+//! - `theme`    the Windows 7 flavoured light/dark skin and custom widgets
+//! - `settings` user preferences and data locations
+//! - `settings_dialog` the Settings window
+//! - `sound`    synthesized notification sounds
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod assistants;
+mod book;
+mod canvas;
+mod editor;
+mod export;
+mod keys;
+mod library;
+mod mcp;
+mod net;
+mod render;
+mod settings;
+mod settings_dialog;
+mod sound;
+mod theme;
+
+fn main() -> eframe::Result {
+    settings::adopt_old_data();
+    // Started by an AI assistant rather than by the user: serve it and exit,
+    // without opening a window.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        mcp::run();
+        return Ok(());
+    }
+    // The window and taskbar icon. Installed copies also get one from the
+    // desktop entry (Linux), the executable (Windows) or the bundle (macOS).
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icons/flyleaf-256.png"))
+        .unwrap_or_default();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Flyleaf")
+            .with_app_id("flyleaf")
+            .with_inner_size([1200.0, 780.0])
+            .with_min_inner_size([780.0, 480.0])
+            .with_icon(icon),
+        ..Default::default()
+    };
+    eframe::run_native("Flyleaf", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+}
