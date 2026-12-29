@@ -668,25 +668,67 @@ pub fn icon_tool_button(
     response
 }
 
+/// A sample of a colour. See-through ones show squares behind them, `None`
+/// a slash.
+fn paint_sample(painter: &Painter, rect: Rect, color: Option<Color32>, p: &Palette) {
+    painter.rect_filled(rect, 2, p.input_bg);
+    match color {
+        Some(c) => {
+            if !c.is_opaque() {
+                let half = rect.size() / 2.0;
+                let dark = Color32::from_gray(130);
+                painter.rect_filled(Rect::from_min_size(rect.min, half), 0, dark);
+                painter.rect_filled(Rect::from_min_size(rect.center(), half), 0, dark);
+            }
+            painter.rect_filled(rect, 2, c);
+        }
+        None => {
+            let line = Stroke::new(1.5, rgb(0xD8_4A_38));
+            painter.line_segment([rect.left_bottom(), rect.right_top()], line);
+        }
+    }
+    painter.rect_stroke(rect, 2, Stroke::new(1.0, p.border), StrokeKind::Inside);
+}
+
+/// Toolbar button that opens a palette: icon, name, the current colour and a
+/// small arrow.
+pub fn color_button(ui: &mut Ui, icon: &str, name: &str, color: Option<Color32>, open: bool) -> Response {
+    let p = pal(ui);
+    let enabled = ui.is_enabled();
+    let ink = if enabled { p.text } else { p.text_weak };
+    let label = ui.painter().layout_no_wrap(format!("{icon} {name}"), font(13.0), ink);
+    let size = vec2(label.size().x + 54.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let g = if !enabled {
+            &p.btn_off
+        } else if response.is_pointer_button_down_on() || open {
+            &p.btn_down
+        } else if response.hovered() || response.has_focus() {
+            &p.btn_hot
+        } else {
+            &p.btn
+        };
+        paint_glass(ui.painter(), rect, g);
+        let y = rect.center().y;
+        ui.painter().galley(Pos2::new(rect.left() + 8.0, y - label.size().y / 2.0), label, ink);
+        let sample = Rect::from_center_size(Pos2::new(rect.right() - 29.0, y), Vec2::splat(14.0));
+        if enabled {
+            paint_sample(ui.painter(), sample, color, p);
+        }
+        let arrow = Pos2::new(rect.right() - 11.0, y);
+        ui.painter().text(arrow, Align2::CENTER_CENTER, egui_phosphor::regular::CARET_DOWN, font(10.0), ink);
+    }
+    response
+}
+
 /// Colour swatch button. `None` paints the "no fill" slash.
 pub fn swatch(ui: &mut Ui, color: Option<Color32>, selected: bool, tip: &str) -> Response {
     let p = pal(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let inner = rect.shrink(2.0);
-        match color {
-            Some(c) => {
-                ui.painter().rect_filled(inner, 2, c);
-            }
-            None => {
-                ui.painter().rect_filled(inner, 2, p.input_bg);
-                ui.painter().line_segment(
-                    [inner.left_bottom(), inner.right_top()],
-                    Stroke::new(1.5, rgb(0xD8_4A_38)),
-                );
-            }
-        }
-        ui.painter().rect_stroke(inner, 2, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        paint_sample(ui.painter(), inner, color, p);
         if selected || response.hovered() {
             let c = if selected { p.accent } else { p.sel_border };
             ui.painter().rect_stroke(rect, 3, Stroke::new(1.5, c), StrokeKind::Inside);

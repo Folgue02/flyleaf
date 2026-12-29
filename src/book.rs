@@ -133,6 +133,20 @@ impl Kind {
         )
     }
 
+    /// Whether a fill colour shows on this kind.
+    pub fn takes_fill(self) -> bool {
+        matches!(
+            self,
+            Kind::Rect
+                | Kind::Ellipse
+                | Kind::Diamond
+                | Kind::Note
+                | Kind::UiWindow
+                | Kind::UiPanel
+                | Kind::UiTabs
+        )
+    }
+
     pub fn is_widget(self) -> bool {
         self.as_str().starts_with("ui-")
     }

@@ -222,6 +222,41 @@ enum MenuAction {
     EditText,
 }
 
+/// One part of how an element looks.
+#[derive(Clone, Copy)]
+pub enum Style {
+    Line(Color32),
+    Fill(Option<Color32>),
+    SeeThrough(bool),
+    Width(f32),
+}
+
+/// What the toolbar shows as the current style.
+pub struct ShownStyle {
+    pub line: Color32,
+    /// Without its see-through part.
+    pub fill: Option<Color32>,
+    pub see_through: bool,
+    pub width: f32,
+    pub takes_fill: bool,
+    pub can_see_through: bool,
+}
+
+/// How solid a see-through fill is, out of 255.
+const SEE_THROUGH: u8 = 102;
+
+/// A fill colour, solid or see-through.
+pub fn fill_ink(c: Color32, see_through: bool) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, if see_through { SEE_THROUGH } else { 255 })
+}
+
+/// Ink that can be read on a note of this colour.
+pub fn note_ink(paper: Color32) -> Color32 {
+    let light = paper.r() as u32 * 299 + paper.g() as u32 * 587 + paper.b() as u32 * 114;
+    if light < 115_000 { Color32::from_rgb(0xF5, 0xF5, 0xF5) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) }
+}
+
 pub struct Canvas {
     pub tool: Tool,
     /// The tool as of the last frame, to notice a switch.
@@ -229,9 +264,10 @@ pub struct Canvas {
     pub pan: Vec2,
     pub zoom: f32,
     pub selection: Vec<String>,
-    pub stroke: Color32,
-    pub fill: Option<Color32>,
-    pub width: f32,
+    stroke: Color32,
+    fill: Option<Color32>,
+    see_through: bool,
+    width: f32,
     pub font: f32,
     pub wheel_zooms: bool,
     pub double_click_text: bool,
@@ -258,6 +294,7 @@ impl Default for Canvas {
             selection: Vec::new(),
             stroke: Color32::from_rgb(0x1E, 0x1E, 0x1E),
             fill: None,
+            see_through: false,
             width: 2.0,
             font: 16.0,
             wheel_zooms: false,
@@ -438,22 +475,70 @@ impl Canvas {
         self.pan = vec2(40.0, 40.0);
     }
 
-    /// Apply the current stroke / fill / width to the selection.
-    pub fn apply_style(&mut self, book: &mut Book, page: &str) {
-        if self.selection.is_empty() {
-            return;
-        }
-        for id in self.selection.clone() {
-            if let Some(mut el) = self.find(&id).cloned() {
-                el.stroke = self.stroke;
-                el.width = self.width;
-                if !matches!(el.kind, Kind::Stroke | Kind::Line | Kind::Arrow | Kind::Text) {
-                    el.fill = self.fill;
+    /// The colours and thickness to show in the toolbar: those of what is
+    /// selected, or else what the next element will get.
+    pub fn shown_style(&self) -> ShownStyle {
+        let picked: Vec<&Element> = self.selection.iter().filter_map(|id| self.find(id)).collect();
+        let mut shown = ShownStyle {
+            line: self.stroke,
+            fill: self.fill,
+            see_through: self.see_through,
+            width: self.width,
+            takes_fill: match self.tool {
+                Tool::Select | Tool::Pan => true,
+                tool => matches!(tool.kind(), Some(Kind::Rect | Kind::Ellipse | Kind::Diamond)),
+            },
+            can_see_through: true,
+        };
+        if let Some(first) = picked.first() {
+            shown.line = first.stroke;
+            shown.width = first.width;
+            shown.can_see_through = picked.iter().any(|e| e.kind.takes_fill() && e.kind != Kind::Note);
+            let filled = picked.iter().find(|e| e.kind.takes_fill());
+            shown.takes_fill = filled.is_some();
+            if let Some(el) = filled {
+                shown.fill = el.fill.map(|c| fill_ink(c, false));
+                if let Some(fill) = el.fill {
+                    shown.see_through = !fill.is_opaque();
                 }
-                book.put_element(page, &el);
             }
         }
-        self.commit(book, page);
+        shown
+    }
+
+    /// Change one part of the style, for what is selected and for what is
+    /// drawn next. The rest of what is selected stays as it is.
+    pub fn set_style(&mut self, book: &mut Book, page: Option<&str>, style: Style) {
+        match style {
+            Style::Line(color) => self.stroke = color,
+            Style::Fill(color) => self.fill = color,
+            Style::SeeThrough(on) => self.see_through = on,
+            Style::Width(width) => self.width = width,
+        }
+        let Some(page) = page else { return };
+        let mut changed = false;
+        for id in &self.selection {
+            let Some(mut el) = self.find(id).cloned() else { continue };
+            // A note is paper: always solid.
+            let note = el.kind == Kind::Note;
+            match style {
+                Style::Line(color) => el.stroke = color,
+                Style::Width(width) => el.width = width,
+                Style::Fill(color) if el.kind.takes_fill() => {
+                    let see_through = el.fill.map_or(self.see_through, |f| !f.is_opaque());
+                    el.fill = color.map(|c| fill_ink(c, see_through && !note));
+                }
+                Style::SeeThrough(on) if el.kind.takes_fill() && !note => {
+                    el.fill = el.fill.map(|c| fill_ink(c, on));
+                }
+                Style::Fill(_) | Style::SeeThrough(_) => continue,
+            }
+            book.put_element(page, &el);
+            changed = true;
+        }
+        if changed {
+            self.commit(book, page);
+        }
     }
 
     pub fn delete_selection(&mut self, book: &mut Book, page: &str) {
@@ -649,7 +734,9 @@ impl Canvas {
         el.z = self.top_z();
         el.fill = match kind {
             Kind::Note => Some(Color32::from_rgb(0xFF, 0xF2, 0xA8)),
-            Kind::Rect | Kind::Ellipse | Kind::Diamond => self.fill,
+            Kind::Rect | Kind::Ellipse | Kind::Diamond => {
+                self.fill.map(|c| fill_ink(c, self.see_through))
+            }
             _ => None,
         };
         el.text = default_text(kind).to_owned();
@@ -1713,10 +1800,10 @@ fn paint_element(
             painter.rect_filled(r, round, paper);
             let pad = r.shrink(8.0 * zoom);
             if !text.is_empty() && size >= 3.0 {
-                let dark_ink = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+                let text_ink = note_ink(paper);
                 let galley =
-                    painter.layout(text.to_owned(), page_font(size), dark_ink, pad.width().max(10.0));
-                painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, dark_ink);
+                    painter.layout(text.to_owned(), page_font(size), text_ink, pad.width().max(10.0));
+                painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, text_ink);
             }
         }
         Kind::Image => match texture {

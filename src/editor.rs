@@ -13,15 +13,19 @@ use crate::app::{ConfirmAction, Dialog, PromptAction};
 use egui_phosphor::regular as icons;
 
 use crate::book::{Book, Chapter, Comment, Element, ElementWire, Kind, ago, branch, now_ms};
-use crate::canvas::{Canvas, RemoteCursor, Tool, adapt, widget_preview};
+use crate::canvas::{Canvas, RemoteCursor, ShownStyle, Style, Tool, adapt, fill_ink, widget_preview};
 use crate::i18n::{t, tf};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
 use crate::settings::Settings;
 use crate::settings_dialog::SettingsDialog;
 use crate::theme::{self, Avatars, pal};
 
-const STROKES: [u32; 6] = [0x1E1E1E, 0xE03131, 0x2F9E44, 0x1971C2, 0xF08C00, 0x9C36B5];
-const FILLS: [u32; 5] = [0xFFC9C9, 0xB2F2BB, 0xA5D8FF, 0xFFEC99, 0xE9ECEF];
+/// Colours offered for lines and fills: a strong row and a pastel one.
+const COLORS: [[u32; 7]; 2] = [
+    [0x1E1E1E, 0x868E96, 0xE03131, 0xF08C00, 0x2F9E44, 0x1971C2, 0x9C36B5],
+    [0xFFFFFF, 0xE9ECEF, 0xFFC9C9, 0xFFEC99, 0xB2F2BB, 0xA5D8FF, 0xEEBEFA],
+];
+const RECENT_COLORS: usize = 7;
 const WIDTHS: [f32; 3] = [1.5, 3.0, 6.0];
 
 fn hex(c: u32) -> Color32 {
@@ -30,6 +34,22 @@ fn hex(c: u32) -> Color32 {
 
 fn rgb3(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
+}
+
+/// Whether two colours look the same. See-through ones lose a little when
+/// stored, so they need not match exactly.
+fn same_color(a: Color32, b: Color32) -> bool {
+    [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())].iter().all(|(x, y)| x.abs_diff(*y) <= 3)
+}
+
+/// A colour being mixed in one of the two palettes.
+struct Mixing {
+    fill: bool,
+    /// As seen on screen, so not yet adapted to the theme.
+    color: Color32,
+    /// Moved since it was last given to the page.
+    pending: bool,
+    used: bool,
 }
 
 #[derive(Default)]
@@ -99,6 +119,7 @@ pub struct Editor {
     /// A widget being dragged out of the palette.
     palette_drag: Option<Tool>,
     last_inbox: Instant,
+    mixing: Option<Mixing>,
 }
 
 impl Drop for Editor {
@@ -139,6 +160,7 @@ impl Editor {
             comments_rev: 0,
             palette_drag: None,
             last_inbox: Instant::now() - Duration::from_secs(60),
+            mixing: None,
         }
     }
 
@@ -746,8 +768,137 @@ impl Editor {
 
     // ------------------------------------------------------------- tool bar
 
-    fn tool_bar(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
+    /// The Line or the Fill button, and the palette it opens.
+    fn color_menu(
+        &mut self,
+        ui: &mut Ui,
+        settings: &mut Settings,
+        out: &mut EditorOut,
+        fill: bool,
+        shown: &ShownStyle,
+    ) {
         let p = pal(ui);
+        let page = self.page.clone();
+        let current = if fill { shown.fill } else { Some(shown.line) };
+        let sample = |c: Color32| adapt(fill_ink(c, fill && shown.see_through && shown.can_see_through), p.dark);
+        let (icon, name, tip) = if fill {
+            (icons::PAINT_BUCKET, t("Fill"), t("Fill colour"))
+        } else {
+            (icons::PENCIL_LINE, t("Line"), t("Line colour"))
+        };
+        let popup_id = ui.scope_id().with(("colours", fill));
+        let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+        let button = ui
+            .add_enabled_ui(!fill || shown.takes_fill, |ui| {
+                theme::color_button(ui, icon, name, current.map(sample), open)
+            })
+            .inner
+            .on_hover_text(tip)
+            .on_disabled_hover_text(t("Only shapes, notes and windows can be filled."));
+
+        let mut style = None;
+        let popup = egui::Popup::from_toggle_button_response(&button)
+            .id(popup_id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 6.0);
+                let mut pick = |ui: &mut Ui, color: Option<Color32>, tip: &str| {
+                    let selected = match (color, current) {
+                        (Some(a), Some(b)) => same_color(a, b),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if theme::swatch(ui, color.map(sample), selected, tip).clicked() {
+                        style = Some(if fill { Style::Fill(color) } else { Style::Line(color.unwrap_or_default()) });
+                        ui.close();
+                    }
+                };
+                if fill {
+                    ui.horizontal(|ui| {
+                        pick(ui, None, t("No fill"));
+                        ui.label(t("No fill"));
+                    });
+                }
+                for row in COLORS {
+                    ui.horizontal(|ui| {
+                        for c in row {
+                            pick(ui, Some(hex(c)), tip);
+                        }
+                    });
+                }
+                if !settings.recent_colors.is_empty() {
+                    ui.label(RichText::new(t("Recent")).size(11.5).color(p.text_weak));
+                    ui.horizontal(|ui| {
+                        for c in &settings.recent_colors {
+                            pick(ui, Some(rgb3(*c)), tip);
+                        }
+                    });
+                }
+                if fill {
+                    ui.separator();
+                    ui.add_enabled_ui(shown.fill.is_some() && shown.can_see_through, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut see_through = shown.see_through && shown.can_see_through;
+                            let before = see_through;
+                            theme::radio(ui, &mut see_through, false, t("Solid"));
+                            theme::radio(ui, &mut see_through, true, t("See-through"));
+                            if see_through != before {
+                                style = Some(Style::SeeThrough(see_through));
+                            }
+                        });
+                    });
+                }
+                ui.separator();
+                let mixing = self.mixing.as_ref().is_some_and(|m| m.fill == fill);
+                let label = format!("{} {}", icons::PALETTE, t("Custom colour"));
+                if theme::button_ex(ui, &label, mixing, vec2(0.0, 24.0)).clicked() && !mixing {
+                    let color = adapt(current.unwrap_or(hex(COLORS[1][5])), p.dark);
+                    self.mixing = Some(Mixing { fill, color, pending: false, used: false });
+                }
+                if let Some(mixing) = self.mixing.as_mut().filter(|m| m.fill == fill) {
+                    let opaque = egui::color_picker::Alpha::Opaque;
+                    if egui::color_picker::color_picker_color32(ui, &mut mixing.color, opaque) {
+                        mixing.pending = true;
+                    }
+                    // Only once let go of: every change is sent to everyone
+                    // in the session.
+                    if mixing.pending && !ui.input(|i| i.pointer.any_down()) {
+                        mixing.pending = false;
+                        mixing.used = true;
+                        let color = adapt(mixing.color, p.dark);
+                        style = Some(if fill { Style::Fill(Some(color)) } else { Style::Line(color) });
+                    }
+                }
+            });
+
+        if let Some(popup) = &popup {
+            // Starting to draw closes the palette too, not only a click.
+            let area = popup.response.rect.union(button.rect);
+            let beside = ui.input(|i| {
+                i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|at| !area.contains(at))
+            });
+            if beside {
+                egui::Popup::close_id(ui.ctx(), popup_id);
+            }
+        } else if let Some(mixed) = self.mixing.take_if(|m| m.fill == fill) {
+            if mixed.used {
+                let color = adapt(mixed.color, p.dark);
+                let [r, g, b, _] = color.to_array();
+                let recent = &mut settings.recent_colors;
+                recent.retain(|c| !same_color(rgb3(*c), color));
+                if !COLORS.iter().flatten().any(|c| same_color(hex(*c), color)) {
+                    recent.insert(0, [r, g, b]);
+                }
+                recent.truncate(RECENT_COLORS);
+                out.settings_changed = true;
+            }
+        }
+        if let Some(style) = style {
+            self.canvas.set_style(&mut self.book, page.as_deref(), style);
+        }
+    }
+
+    fn tool_bar(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
         let page = self.page.clone();
         Panel::top("ed-tools").exact_size(38.0).frame(Frame::NONE).show_separator_line(false).show(
             ui,
@@ -789,33 +940,13 @@ impl Editor {
                     }
 
                     theme::bar_separator(ui);
-                    let mut restyle = false;
-                    for c in STROKES {
-                        let color = hex(c);
-                        let shown = Some(adapt(color, p.dark));
-                        if theme::swatch(ui, shown, self.canvas.stroke == color, t("Line colour")).clicked()
-                        {
-                            self.canvas.stroke = color;
-                            restyle = true;
-                        }
-                    }
-                    theme::bar_separator(ui);
-                    if theme::swatch(ui, None, self.canvas.fill.is_none(), t("No fill")).clicked() {
-                        self.canvas.fill = None;
-                        restyle = true;
-                    }
-                    for c in FILLS {
-                        let color = hex(c);
-                        let shown = Some(adapt(color, p.dark));
-                        let selected = self.canvas.fill == Some(color);
-                        if theme::swatch(ui, shown, selected, t("Fill colour")).clicked() {
-                            self.canvas.fill = Some(color);
-                            restyle = true;
-                        }
-                    }
+                    let shown = self.canvas.shown_style();
+                    self.color_menu(ui, settings, out, false, &shown);
+                    ui.add_space(4.0);
+                    self.color_menu(ui, settings, out, true, &shown);
                     theme::bar_separator(ui);
                     for (i, w) in WIDTHS.into_iter().enumerate() {
-                        let selected = self.canvas.width == w;
+                        let selected = shown.width == w;
                         let icon = |painter: &egui::Painter, rect: egui::Rect, color: Color32| {
                             painter.line_segment(
                                 [rect.left_center(), rect.right_center()],
@@ -823,13 +954,7 @@ impl Editor {
                             );
                         };
                         if theme::tool_button(ui, 30.0, selected, t("Line thickness"), icon).clicked() {
-                            self.canvas.width = w;
-                            restyle = true;
-                        }
-                    }
-                    if restyle {
-                        if let Some(page) = &page {
-                            self.canvas.apply_style(&mut self.book, page);
+                            self.canvas.set_style(&mut self.book, page.as_deref(), Style::Width(w));
                         }
                     }
 

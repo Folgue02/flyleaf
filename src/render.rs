@@ -26,7 +26,8 @@ fn esc(text: &str) -> String {
 }
 
 fn hex(c: Color32) -> String {
-    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    if a == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{a:02X}") }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -173,7 +174,8 @@ fn element(out: &mut String, book: &Book, el: &Element) {
         Kind::Note => {
             let paper = el.fill.map(hex).unwrap_or_else(|| "#FFF2A8".to_owned());
             let _ = writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{paper}" stroke="#D9C96A" stroke-width="1"/>"##);
-            text_block(out, r.shrink(8.0), text, el.font, "#2B2B2B", Across::Left, Down::Top);
+            let text_ink = hex(el.fill.map_or(Color32::from_rgb(0x2B, 0x2B, 0x2B), crate::canvas::note_ink));
+            text_block(out, r.shrink(8.0), text, el.font, &text_ink, Across::Left, Down::Top);
         }
         Kind::Image => {
             let data = book.blob(&el.blob).and_then(|bytes| mime(&bytes).map(|m| (m, bytes)));

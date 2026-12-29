@@ -79,6 +79,8 @@ pub struct Settings {
     pub show_cursors: bool,
     /// Show what others are drawing before they let go of the mouse.
     pub show_drafts: bool,
+    /// Colours mixed by the user, newest first.
+    pub recent_colors: Vec<[u8; 3]>,
     pub keymap: Keymap,
     /// Keyboard layout chosen by the user; `None` goes by `seen_layout`.
     pub layout: Option<Layout>,
@@ -121,6 +123,7 @@ impl Default for Settings {
             wheel_zooms: false,
             show_cursors: true,
             show_drafts: true,
+            recent_colors: Vec::new(),
             keymap: Keymap::default(),
             layout: None,
             seen_layout: Layout::English,
