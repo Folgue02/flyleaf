@@ -9,6 +9,7 @@ use egui::{
 
 use egui_phosphor::regular as icons;
 
+use crate::assistants::{self, Status};
 use crate::book::{self, Book, BookInfo};
 use crate::editor::Editor;
 use crate::net::{ChatLine, Msg, NetEvent, Session};
@@ -62,6 +63,9 @@ pub enum Dialog {
     Versions { name: String },
     /// `scope`: 0 page, 1 section, 2 book. `built` is the scope `text` was
     /// made for.
+    /// Connect Claude, or a question to take to it.
+    Claude { status: Status, outcome: Option<String>, copied: bool },
+    /// Save as text or as a picture.
     Export { scope: usize, built: Option<usize>, text: String },
     Message { title: String, text: String },
 }
@@ -687,6 +691,95 @@ impl App {
                 }
             }
 
+            Dialog::Claude { status, outcome, copied } => match &self.editor {
+                None => close = true,
+                Some(editor) => {
+                    let book = editor.book.title();
+                    let outline = editor.book.outline();
+                    let page = editor.page.as_ref().and_then(|id| {
+                        outline.iter().flat_map(|c| &c.pages).find(|page| &page.id == id)
+                    });
+                    let question = match page {
+                        Some(page) => tf(
+                            "Look at the page \"{page}\" in my Flyleaf book \"{book}\".",
+                            &[("page", &page.title), ("book", &book)],
+                        ),
+                        None => tf("Look at my Flyleaf book \"{book}\".", &[("book", &book)]),
+                    };
+                    let connect = matches!(status, Status::Disconnected | Status::Stale);
+                    let (clicked, x) = theme::dialog(ctx, "dlg-claude", t("Ask Claude"), 480.0, |ui| {
+                        let weak = pal(ui).text_weak;
+                        let hint = |ui: &mut egui::Ui, text: &str| {
+                            ui.label(RichText::new(text).size(12.0).color(weak));
+                        };
+                        match status {
+                            Status::Disconnected => {
+                                ui.label(t("Connect Claude once and it can look at your books by itself. There is nothing to export."));
+                                hint(ui, t("Claude will be able to look at the pages of all your books and leave comments. It cannot change your pages. Pages it looks at are sent to Claude."));
+                            }
+                            Status::Stale => {
+                                ui.label(t("Flyleaf has moved since you connected Claude, so it needs connecting again."));
+                            }
+                            Status::NotInstalled => {
+                                ui.label(t("Claude Desktop was not found on this computer."));
+                            }
+                            Status::Connected => {
+                                if outcome.is_none() {
+                                    ui.label(t("Claude is connected and can look at your books."));
+                                }
+                            }
+                        }
+                        if let Some(outcome) = outcome {
+                            ui.label(outcome.as_str());
+                        }
+                        if *status != Status::Connected {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Claude Code").strong());
+                            if theme::button(ui, t("Copy setup command")).clicked() {
+                                ui.ctx().copy_text(assistants::claude_code_command());
+                                *copied = true;
+                            }
+                            hint(ui, if *copied {
+                                t("Copied. Paste it into a terminal and press Enter.")
+                            } else {
+                                t("For people who use Claude in a terminal.")
+                            });
+                        }
+                        if !connect {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t("Your question")).strong());
+                            let mut shown = question.as_str();
+                            ui.add(TextEdit::multiline(&mut shown).desired_rows(2).desired_width(f32::INFINITY));
+                            hint(ui, t("Paste this into Claude and add what you want to know. You can also ask it to leave comments on the page."));
+                        }
+                        if *status == Status::Connected {
+                            hint(ui, t("To disconnect Claude, go to Settings, AI assistant."));
+                        }
+                        let main = if connect { "Connect Claude" } else { "Copy question" };
+                        theme::dialog_buttons(ui, &[main, "Close"])
+                    });
+                    match clicked {
+                        Some(0) if connect => {
+                            *outcome = Some(match assistants::connect() {
+                                Ok(()) => t("Claude is connected. Restart Claude, then ask it about your Flyleaf books.").to_owned(),
+                                Err(e) => tf("Claude could not be connected: {e}", &[("e", &e)]),
+                            });
+                            *status = assistants::status();
+                        }
+                        Some(0) => {
+                            ctx.copy_text(question);
+                            if let Some(editor) = &mut self.editor {
+                                editor.notice = Some(t("The question was copied. Paste it into Claude.").to_owned());
+                            }
+                            close = true;
+                        }
+                        Some(_) => close = true,
+                        None => {}
+                    }
+                    close |= x;
+                }
+            },
+
             Dialog::Export { scope, built, text } => match &mut self.editor {
                 None => close = true,
                 Some(editor) => {
@@ -707,7 +800,7 @@ impl App {
                         *built = Some(*scope);
                     }
                     let has_page = section.is_some();
-                    let (clicked, x) = theme::dialog(ctx, "dlg-export", t("Export as text"), 560.0, |ui| {
+                    let (clicked, x) = theme::dialog(ctx, "dlg-export", t("Save as text or picture"), 560.0, |ui| {
                         ui.label(
                             t("A Markdown description of the content, with its comments, that you \
                              can paste into an AI assistant or keep as notes."),
@@ -738,7 +831,7 @@ impl App {
                     match clicked {
                         Some(0) => {
                             ctx.copy_text(text.clone());
-                            editor.notice = Some(t("The export was copied to the clipboard.").to_owned());
+                            editor.notice = Some(t("The text was copied to the clipboard.").to_owned());
                             close = true;
                         }
                         Some(1) => {
@@ -754,8 +847,8 @@ impl App {
                                 .save_file();
                             if let Some(path) = picked {
                                 editor.notice = Some(match std::fs::write(&path, text.as_bytes()) {
-                                    Ok(()) => tf("Exported to {path}", &[("path", &path.display())]),
-                                    Err(e) => tf("Could not write the export: {e}", &[("e", &e)]),
+                                    Ok(()) => tf("Saved to {path}", &[("path", &path.display())]),
+                                    Err(e) => tf("Could not save the file: {e}", &[("e", &e)]),
                                 });
                                 close = true;
                             }

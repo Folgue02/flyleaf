@@ -720,8 +720,18 @@ impl Editor {
                         {
                             out.dialog = Some(Dialog::Share { password: String::new() });
                         }
-                        if theme::bar_button(ui, &format!("{} {}", icons::EXPORT, t("Export")))
-                            .on_hover_text(t("Export as text, for example to give to an AI"))
+                        if theme::bar_button(ui, &format!("{} {}", icons::SPARKLE, t("Ask Claude")))
+                            .on_hover_text(t("Let Claude look at this book, and ask it about it"))
+                            .clicked()
+                        {
+                            out.dialog = Some(Dialog::Claude {
+                                status: crate::assistants::status(),
+                                outcome: None,
+                                copied: false,
+                            });
+                        }
+                        if theme::bar_button(ui, &format!("{} {}", icons::DOWNLOAD_SIMPLE, t("Save as…")))
+                            .on_hover_text(t("Save as text or as a picture"))
                             .clicked()
                         {
                             out.dialog = Some(Dialog::Export { scope: 0, built: None, text: String::new() });
