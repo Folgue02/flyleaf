@@ -243,7 +243,7 @@ impl App {
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
-                        if theme::bar_button(ui, "Settings").clicked() {
+                        if theme::bar_button(ui, &format!("{} Settings", icons::GEAR)).clicked() {
                             self.dialog = Some(Dialog::Settings(Box::new(SettingsDialog::new(&self.settings))));
                         }
                     });
@@ -256,7 +256,7 @@ impl App {
                 theme::command_band(ui);
                 ui.horizontal_centered(|ui| {
                     ui.add_space(12.0);
-                    if theme::button(ui, "New book").clicked() {
+                    if theme::button(ui, &format!("{} New book", icons::NOTEBOOK)).clicked() {
                         self.dialog = Some(Dialog::Prompt {
                             title: "New book".to_owned(),
                             label: "Title".to_owned(),
@@ -265,7 +265,7 @@ impl App {
                             focus: true,
                         });
                     }
-                    if theme::button(ui, "New folder").clicked() {
+                    if theme::button(ui, &format!("{} New folder", icons::FOLDER_PLUS)).clicked() {
                         self.dialog = Some(Dialog::Prompt {
                             title: "New folder".to_owned(),
                             label: "Name".to_owned(),
@@ -274,7 +274,7 @@ impl App {
                             focus: true,
                         });
                     }
-                    if theme::button(ui, "Join a shared book")
+                    if theme::button(ui, &format!("{} Join a shared book", icons::USERS))
                         .on_hover_text("Enter an invite code somebody sent you")
                         .clicked()
                     {
