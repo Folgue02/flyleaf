@@ -47,6 +47,8 @@ pub struct Settings {
     pub color: [u8; 3],
     pub theme: ThemeChoice,
     pub look: Look,
+    /// Has been through (or skipped) the setup at the first start.
+    pub welcomed: bool,
     /// Language chosen by the user; `None` goes by the computer's.
     pub language: Option<Language>,
     pub show_grid: bool,
@@ -97,6 +99,7 @@ impl Default for Settings {
             color: COLORS[pick],
             theme: ThemeChoice::System,
             look: Look::Classic,
+            welcomed: false,
             language: None,
             show_grid: false,
             chat_open: true,
@@ -145,10 +148,13 @@ fn avatar_path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        let mut settings: Settings = std::fs::read(settings_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let saved: Option<serde_json::Value> =
+            std::fs::read(settings_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        // Settings from before there was a setup: not a first start.
+        let older = saved.as_ref().is_some_and(|v| v.get("welcomed").is_none());
+        let mut settings: Settings =
+            saved.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        settings.welcomed |= older;
         settings.avatar = std::fs::read(avatar_path()).unwrap_or_default();
         settings
     }

@@ -18,6 +18,7 @@ use crate::library::{Folder, Item, Library};
 use crate::settings::Settings;
 use crate::settings_dialog::{Outcome, SettingsDialog};
 use crate::theme::{self, Avatars, font, pal};
+use crate::welcome::Welcome;
 
 pub enum PromptAction {
     NewBook,
@@ -51,6 +52,8 @@ impl ConfirmAction {
 }
 
 pub enum Dialog {
+    /// The setup at the first start.
+    Welcome(Box<Welcome>),
     Settings(Box<SettingsDialog>),
     Prompt { title: String, label: String, text: String, action: PromptAction, focus: bool },
     Confirm { title: String, message: String, action: ConfirmAction },
@@ -121,13 +124,14 @@ impl App {
         fonts.families.insert(egui::FontFamily::Name(theme::PAGE_FONT.into()), page);
         cc.egui_ctx.set_fonts(fonts);
         settings.apply(&cc.egui_ctx);
+        let dialog = (!settings.welcomed).then(|| Dialog::Welcome(Box::new(Welcome::new(&settings))));
         Self {
             settings,
             books: book::list_books(),
             library: Library::load(),
             folder: String::new(),
             editor: None,
-            dialog: None,
+            dialog,
             joining: None,
             early_updates: Vec::new(),
             avatars: Avatars::default(),
@@ -527,6 +531,15 @@ impl App {
         let mut next = None;
 
         match &mut dialog {
+            Dialog::Welcome(window) => {
+                if let Some(settings) = window.show(ctx, &self.settings, &mut self.avatars) {
+                    self.settings = settings;
+                    self.settings.save();
+                    self.settings.apply(ctx);
+                    close = true;
+                }
+            }
+
             Dialog::Settings(window) => {
                 let outcome = window.show(ctx, &self.settings, &mut self.avatars);
                 if matches!(outcome, Outcome::Apply | Outcome::Save) {

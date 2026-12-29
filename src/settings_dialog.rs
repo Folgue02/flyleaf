@@ -281,7 +281,7 @@ impl SettingsDialog {
         Outcome::Open
     }
 
-    fn profile(&mut self, ui: &mut Ui, avatars: &mut Avatars) {
+    pub fn profile(&mut self, ui: &mut Ui, avatars: &mut Avatars) {
         let draft = &mut self.draft;
         heading(ui, t("Name"));
         ui.add(TextEdit::singleline(&mut draft.name).desired_width(240.0));
@@ -341,7 +341,23 @@ impl SettingsDialog {
         });
         hint(ui, t("Automatic uses the language of this computer."));
         ui.add_space(8.0);
+        self.look(ui);
+        ui.add_space(8.0);
 
+        heading(ui, t("Size of the app"));
+        let mut percent = (self.draft.scale * 100.0).round();
+        ui.add(Slider::new(&mut percent, 75.0..=175.0).step_by(5.0).suffix("%"));
+        self.draft.scale = percent / 100.0;
+        hint(ui, t("Makes text, buttons and panels larger or smaller. Ctrl + and Ctrl - change it too, at any time."));
+        ui.add_space(8.0);
+
+        heading(ui, t("Panels"));
+        theme::checkbox(ui, &mut self.draft.show_minimap, t("Show the minimap"));
+        theme::checkbox(ui, &mut self.draft.show_widgets, t("Show the widget palette"));
+    }
+
+    /// The style, and light or dark.
+    pub fn look(&mut self, ui: &mut Ui) {
         heading(ui, t("Style"));
         ui.horizontal_wrapped(|ui| {
             for look in Look::ALL {
@@ -358,18 +374,6 @@ impl SettingsDialog {
             theme::radio(ui, &mut self.draft.theme, ThemeChoice::Light, t("Light"));
             theme::radio(ui, &mut self.draft.theme, ThemeChoice::Dark, t("Dark"));
         });
-        ui.add_space(8.0);
-
-        heading(ui, t("Size of the app"));
-        let mut percent = (self.draft.scale * 100.0).round();
-        ui.add(Slider::new(&mut percent, 75.0..=175.0).step_by(5.0).suffix("%"));
-        self.draft.scale = percent / 100.0;
-        hint(ui, t("Makes text, buttons and panels larger or smaller. Ctrl + and Ctrl - change it too, at any time."));
-        ui.add_space(8.0);
-
-        heading(ui, t("Panels"));
-        theme::checkbox(ui, &mut self.draft.show_minimap, t("Show the minimap"));
-        theme::checkbox(ui, &mut self.draft.show_widgets, t("Show the widget palette"));
     }
 
     fn page(&mut self, ui: &mut Ui) {
@@ -617,6 +621,7 @@ impl SettingsDialog {
                 avatar: self.draft.avatar.clone(),
                 seen_layout: self.draft.seen_layout,
                 language: self.draft.language,
+                welcomed: self.draft.welcomed,
                 ..Settings::default()
             };
         }

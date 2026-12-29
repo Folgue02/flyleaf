@@ -36,6 +36,7 @@ mod settings;
 mod settings_dialog;
 mod sound;
 mod theme;
+mod welcome;
 
 fn main() -> eframe::Result {
     // Started by an AI assistant rather than by the user: serve it and exit,

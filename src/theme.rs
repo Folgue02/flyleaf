@@ -552,6 +552,13 @@ pub fn button(ui: &mut Ui, text: &str) -> Response {
     button_ex(ui, text, false, vec2(76.0, 24.0))
 }
 
+/// The main button of a window, coloured in the native looks.
+pub fn main_button(ui: &mut Ui, text: &str) -> Response {
+    let p = pal(ui);
+    let fill = (p.look != Look::Classic).then_some(p.primary);
+    push_button(ui, text, false, vec2(76.0, p.row_height), fill)
+}
+
 /// Compact button used inside bars.
 pub fn bar_button(ui: &mut Ui, text: &str) -> Response {
     button_ex(ui, text, false, vec2(0.0, 24.0))
@@ -840,6 +847,50 @@ pub fn bar_separator(ui: &mut Ui) {
     ui.painter().vline(x + 0.5, rect.y_range(), Stroke::new(1.0, p.input_bg.gamma_multiply(0.5)));
 }
 
+/// The button in a dialog's title bar that closes it. Returns whether it was
+/// clicked.
+fn close_button(ui: &Ui, bar: Rect, p: &Palette) -> bool {
+    let y = bar.center().y;
+    let (x_at, x_size) = match p.look {
+        Look::Classic => (bar.right() - 20.0, vec2(28.0, 18.0)),
+        Look::Windows => (bar.right() - 21.0, vec2(42.0, bar.height())),
+        Look::Gtk => (bar.right() - 20.0, Vec2::splat(24.0)),
+        Look::Mac => (bar.left() + 16.0, Vec2::splat(16.0)),
+    };
+    let x_rect = Rect::from_center_size(Pos2::new(x_at, y), x_size);
+    let x = ui.interact(x_rect, ui.scope_id().with("close"), Sense::click());
+    let c = x_rect.center();
+    let hot = x.hovered();
+    let (xc, d) = match p.look {
+        Look::Classic => {
+            if hot {
+                ui.painter().rect_filled(x_rect, 3, p.danger);
+            }
+            (if hot { Color32::WHITE } else { p.title_text }, 4.0)
+        }
+        Look::Windows => {
+            if hot {
+                let ne = p.window_round.saturating_sub(1);
+                ui.painter().rect_filled(x_rect, CornerRadius { ne, ..CornerRadius::ZERO }, p.danger);
+            }
+            (if hot { Color32::WHITE } else { p.title_text }, 4.5)
+        }
+        Look::Gtk => {
+            let fill = if hot { p.btn_down.top0 } else { p.btn_hot.top0 };
+            ui.painter().circle_filled(c, 12.0, fill);
+            (p.title_text, 3.5)
+        }
+        Look::Mac => {
+            ui.painter().circle_filled(c, 6.0, rgb(0xFF5F57));
+            // The cross only shows under the pointer.
+            (if hot { rgb(0x7A1410) } else { Color32::TRANSPARENT }, 2.5)
+        }
+    };
+    ui.painter().line_segment([c + vec2(-d, -d), c + vec2(d, d)], Stroke::new(1.5, xc));
+    ui.painter().line_segment([c + vec2(-d, d), c + vec2(d, -d)], Stroke::new(1.5, xc));
+    x.clicked()
+}
+
 /// A modal dialog with a title bar in the style of the current look.
 /// Returns the closure's value and whether the user asked to close it.
 pub fn dialog<R>(
@@ -847,6 +898,29 @@ pub fn dialog<R>(
     id: &str,
     title: &str,
     width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    any_dialog(ctx, id, title, width, true, add_contents)
+}
+
+/// A dialog without a close button, that Escape and clicks beside it do not
+/// close either. It has to offer its own way out.
+pub fn fixed_dialog<R>(
+    ctx: &Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    any_dialog(ctx, id, title, width, false, add_contents).0
+}
+
+fn any_dialog<R>(
+    ctx: &Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    closable: bool,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
     let p = pal_ctx(ctx);
@@ -872,44 +946,7 @@ pub fn dialog<R>(
             Look::Gtk | Look::Mac => (bar.center(), Align2::CENTER_CENTER),
         };
         ui.painter().text(at, align, title, font(13.0), p.title_text);
-        let (x_at, x_size) = match p.look {
-            Look::Classic => (bar.right() - 20.0, vec2(28.0, 18.0)),
-            Look::Windows => (bar.right() - 21.0, vec2(42.0, bar.height())),
-            Look::Gtk => (bar.right() - 20.0, Vec2::splat(24.0)),
-            Look::Mac => (bar.left() + 16.0, Vec2::splat(16.0)),
-        };
-        let x_rect = Rect::from_center_size(Pos2::new(x_at, y), x_size);
-        let x = ui.interact(x_rect, ui.scope_id().with("close"), Sense::click());
-        let c = x_rect.center();
-        let hot = x.hovered();
-        let (xc, d) = match p.look {
-            Look::Classic => {
-                if hot {
-                    ui.painter().rect_filled(x_rect, 3, p.danger);
-                }
-                (if hot { Color32::WHITE } else { p.title_text }, 4.0)
-            }
-            Look::Windows => {
-                if hot {
-                    let ne = p.window_round.saturating_sub(1);
-                    ui.painter().rect_filled(x_rect, CornerRadius { ne, ..CornerRadius::ZERO }, p.danger);
-                }
-                (if hot { Color32::WHITE } else { p.title_text }, 4.5)
-            }
-            Look::Gtk => {
-                let fill = if hot { p.btn_down.top0 } else { p.btn_hot.top0 };
-                ui.painter().circle_filled(c, 12.0, fill);
-                (p.title_text, 3.5)
-            }
-            Look::Mac => {
-                ui.painter().circle_filled(c, 6.0, rgb(0xFF5F57));
-                // The cross only shows under the pointer.
-                (if hot { rgb(0x7A1410) } else { Color32::TRANSPARENT }, 2.5)
-            }
-        };
-        ui.painter().line_segment([c + vec2(-d, -d), c + vec2(d, d)], Stroke::new(1.5, xc));
-        ui.painter().line_segment([c + vec2(-d, d), c + vec2(d, -d)], Stroke::new(1.5, xc));
-        if x.clicked() {
+        if closable && close_button(ui, bar, p) {
             close = true;
         }
         Frame::new()
