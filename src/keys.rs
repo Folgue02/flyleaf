@@ -11,6 +11,7 @@ use egui_phosphor::regular as icons;
 use serde::{Deserialize, Serialize};
 
 use crate::canvas::Tool;
+use crate::i18n::t;
 
 /// Something a key can do.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -32,7 +33,7 @@ impl Action {
     pub fn group(self) -> Group {
         match self {
             Action::Delete | Action::Tool(Tool::Select | Tool::Pan) => Group::Moving,
-            Action::Tool(Tool::Pen | Tool::Eraser) => Group::Drawing,
+            Action::Tool(Tool::Pen | Tool::Eraser | Tool::Fill) => Group::Drawing,
             Action::Tool(Tool::Rect | Tool::Ellipse | Tool::Diamond | Tool::Line | Tool::Arrow) => Group::Shapes,
             Action::Tool(Tool::Text | Tool::Note) => Group::Writing,
             Action::Tool(_) => Group::Widgets,
@@ -49,10 +50,10 @@ impl Action {
 
     pub fn name(self) -> &'static str {
         match self {
-            Action::Tool(Tool::Pan) => "Pan",
-            Action::Tool(Tool::Select) => "Select",
+            Action::Tool(Tool::Pan) => t("Pan"),
+            Action::Tool(Tool::Select) => t("Select"),
             Action::Tool(tool) => tool.name(),
-            Action::Delete => "Delete selection",
+            Action::Delete => t("Delete selection"),
         }
     }
 
@@ -79,11 +80,11 @@ impl Group {
 
     pub fn name(self) -> &'static str {
         match self {
-            Group::Moving => "Moving and selecting",
-            Group::Drawing => "Drawing",
-            Group::Shapes => "Shapes and lines",
-            Group::Writing => "Writing",
-            Group::Widgets => "Interface widgets",
+            Group::Moving => t("Moving and selecting"),
+            Group::Drawing => t("Drawing"),
+            Group::Shapes => t("Shapes and lines"),
+            Group::Writing => t("Writing"),
+            Group::Widgets => t("Interface widgets"),
         }
     }
 }
@@ -95,9 +96,9 @@ impl Group {
 pub struct Keymap(BTreeMap<String, String>);
 
 impl Default for Keymap {
-    /// The toolbar, in order: 1-5, then the five keys below, then one more.
+    /// The toolbar, in order: 1-5, then the five keys below, then A and S.
     fn default() -> Self {
-        const KEYS: [Key; 11] = [
+        const KEYS: [Key; 12] = [
             Key::Num1,
             Key::Num2,
             Key::Num3,
@@ -109,6 +110,7 @@ impl Default for Keymap {
             Key::R,
             Key::T,
             Key::A,
+            Key::S,
         ];
         let mut map = Keymap(BTreeMap::new());
         for (tool, key) in Tool::ALL.into_iter().zip(KEYS) {
@@ -138,6 +140,16 @@ impl Keymap {
             };
         }
         self.0.insert(action.id(), key.name().to_owned());
+    }
+
+    /// Give an action that is new in this version its default key, unless the
+    /// user has something else there.
+    pub fn introduce(&mut self, action: Action) {
+        if let Some(key) = Keymap::default().key_of(action) {
+            if self.key_of(action).is_none() && self.action_at(key).is_none() {
+                self.bind(action, key);
+            }
+        }
     }
 
     pub fn unbind(&mut self, action: Action) {
@@ -211,10 +223,10 @@ impl Layout {
 
     pub fn name(self) -> &'static str {
         match self {
-            Layout::English => "English (QWERTY)",
-            Layout::German => "German (QWERTZ)",
-            Layout::French => "French (AZERTY)",
-            Layout::Spanish => "Spanish (QWERTY)",
+            Layout::English => t("English (QWERTY)"),
+            Layout::German => t("German (QWERTZ)"),
+            Layout::French => t("French (AZERTY)"),
+            Layout::Spanish => t("Spanish (QWERTY)"),
             Layout::Dvorak => "Dvorak",
             Layout::Colemak => "Colemak",
         }

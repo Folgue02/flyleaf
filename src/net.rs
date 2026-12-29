@@ -26,10 +26,17 @@ use iroh_tickets::endpoint::EndpointTicket;
 use serde::{Deserialize, Serialize};
 
 use crate::book::ElementWire;
+use crate::i18n::{t, tf};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
-const ALPN: &[u8] = b"flyleaf/sync/4";
+/// Both sides first say which version they are, as plain text. That part must
+/// never change, so that any two versions can tell each other apart.
+const ALPN: &[u8] = b"flyleaf/sync/5";
+/// Flyleaf 0.1.0, which does not say its version. Only used to explain why it
+/// cannot join or be joined.
+const ALPN_0_1_0: &[u8] = b"flyleaf/sync/4";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_FRAME: usize = 256 << 20;
 const PASSWORD_CONTEXT: &str = "flyleaf 2026 session password proof v1";
 
@@ -81,6 +88,8 @@ pub enum NetEvent {
     /// Host only: somebody passed the handshake and needs a snapshot.
     PeerJoined { peer: u64, name: String, color: [u8; 3] },
     PeerLeft(u64),
+    /// Host only: somebody with another version was turned away.
+    Refused { version: String },
     Msg(Msg),
     Failed(String),
 }
@@ -153,7 +162,7 @@ fn err(e: impl std::fmt::Display) -> anyhow::Error {
 pub fn parse_invite(code: &str) -> Result<EndpointTicket> {
     let s = code.trim();
     let s = s.strip_prefix("flyleaf://join/").or_else(|| s.strip_prefix("flyleaf:")).unwrap_or(s);
-    s.parse::<EndpointTicket>().map_err(|_| anyhow!("That invite code is not valid."))
+    s.parse::<EndpointTicket>().map_err(|_| anyhow!(t("That invite code is not valid.")))
 }
 
 fn password_proof(password: &str, nonce: &[u8; 32]) -> blake3::Hash {
@@ -193,7 +202,7 @@ impl Session {
             is_host,
             my_id: rand::random(),
             invite: None,
-            status: "Starting…".to_owned(),
+            status: t("Starting…").to_owned(),
             failed: spawned.err().map(|e| e.to_string()),
             peers: BTreeMap::new(),
         }
@@ -233,12 +242,12 @@ impl Session {
             match &event {
                 NetEvent::Ready { invite } => {
                     self.invite = Some(invite.clone());
-                    self.status = "Sharing".to_owned();
+                    self.status = t("Sharing").to_owned();
                 }
                 NetEvent::Status(s) => self.status = s.clone(),
                 NetEvent::Welcome { peer_id } => {
                     self.my_id = *peer_id;
-                    self.status = "Connected".to_owned();
+                    self.status = t("Connected").to_owned();
                 }
                 NetEvent::PeerJoined { peer, name, color } => {
                     self.peers.insert(*peer, Peer::new(name, *color));
@@ -275,9 +284,9 @@ impl Session {
                 }
                 NetEvent::Failed(e) => {
                     self.failed = Some(e.clone());
-                    self.status = "Disconnected".to_owned();
+                    self.status = t("Disconnected").to_owned();
                 }
-                NetEvent::Msg(_) => {}
+                NetEvent::Refused { .. } | NetEvent::Msg(_) => {}
             }
             out.push(event);
         }
@@ -317,6 +326,39 @@ async fn read_frame<R: AsyncRead + Unpin>(recv: &mut R) -> Result<Wire> {
     Ok(postcard::from_bytes(&buf)?)
 }
 
+async fn write_version<W: AsyncWrite + Unpin>(send: &mut W) -> Result<()> {
+    send.write_all(&[VERSION.len() as u8]).await?;
+    send.write_all(VERSION.as_bytes()).await?;
+    send.flush().await?;
+    Ok(())
+}
+
+async fn read_version<R: AsyncRead + Unpin>(recv: &mut R) -> Result<String> {
+    let len = recv.read_u8().await?;
+    let mut buf = vec![0u8; len as usize];
+    recv.read_exact(&mut buf).await?;
+    let text: String = String::from_utf8_lossy(&buf)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || ".-+".contains(*c))
+        .take(24)
+        .collect();
+    Ok(if text.is_empty() { "?".to_owned() } else { text })
+}
+
+/// Why a book shared from another version cannot be joined, and who has to
+/// update.
+fn version_mismatch(host: &str) -> String {
+    let parts = |v: &str| -> Vec<u64> {
+        v.split(['.', '-', '+']).map_while(|part| part.parse().ok()).collect()
+    };
+    let versions: [(&str, &dyn std::fmt::Display); 2] = [("host", &host), ("mine", &VERSION)];
+    if parts(host) > parts(VERSION) {
+        tf("This book is shared from Flyleaf {host}, but you have {mine}. Update Flyleaf to join it.", &versions)
+    } else {
+        tf("This book is shared from Flyleaf {host}, but you have {mine}. Ask the host to update, then join again.", &versions)
+    }
+}
+
 async fn write_loop<W: AsyncWrite + Unpin>(mut send: W, mut queue: UnboundedReceiver<Wire>) {
     while let Some(frame) = queue.recv().await {
         if write_frame(&mut send, &frame).await.is_err() {
@@ -340,9 +382,9 @@ fn relay(peers: &Peers, except: Option<u64>, msg: &Msg) {
 }
 
 async fn host_main(emit: Emit, mut cmd: UnboundedReceiver<Cmd>, password: String) -> Result<()> {
-    emit.send(NetEvent::Status("Opening connection…".to_owned()));
+    emit.send(NetEvent::Status(t("Opening connection…").to_owned()));
     let endpoint =
-        Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec()]).bind().await.map_err(err)?;
+        Endpoint::builder(presets::N0).alpns(vec![ALPN.to_vec(), ALPN_0_1_0.to_vec()]).bind().await.map_err(err)?;
     // Wait until we know how others can reach us, but do not hang forever
     // when the machine is offline: LAN peers can still connect.
     let _ = tokio::time::timeout(Duration::from_secs(8), endpoint.online()).await;
@@ -382,6 +424,24 @@ async fn host_main(emit: Emit, mut cmd: UnboundedReceiver<Cmd>, password: String
     Ok(())
 }
 
+/// Turn away a guest with 0.1.0 in the way that version understands: it shows
+/// the reason it is given.
+async fn refuse_0_1_0(
+    conn: &iroh::endpoint::Connection,
+    mut send: iroh::endpoint::SendStream,
+    mut recv: iroh::endpoint::RecvStream,
+) -> Result<()> {
+    read_frame(&mut recv).await?;
+    write_frame(&mut send, &Wire::Challenge { nonce: rand::random(), needs_password: false }).await?;
+    read_frame(&mut recv).await?;
+    let reason =
+        format!("This book is shared from Flyleaf {VERSION}, but you have 0.1.0. Update Flyleaf to join it.");
+    write_frame(&mut send, &Wire::Denied(reason)).await?;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+    Ok(())
+}
+
 async fn serve_peer(
     conn: iroh::endpoint::Connection,
     emit: Emit,
@@ -389,6 +449,18 @@ async fn serve_peer(
     password: String,
 ) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await.map_err(err)?;
+    if conn.alpn() == ALPN_0_1_0 {
+        emit.send(NetEvent::Refused { version: "0.1.0".to_owned() });
+        return refuse_0_1_0(&conn, send, recv).await;
+    }
+    let version = read_version(&mut recv).await?;
+    write_version(&mut send).await?;
+    if version != VERSION {
+        emit.send(NetEvent::Refused { version });
+        let _ = send.finish();
+        let _ = tokio::time::timeout(Duration::from_secs(3), conn.closed()).await;
+        return Ok(());
+    }
     let Wire::Hello { name, color } = read_frame(&mut recv).await? else {
         bail!("unexpected frame");
     };
@@ -449,21 +521,39 @@ async fn guest_main(
     color: [u8; 3],
 ) -> Result<()> {
     let ticket = parse_invite(&code)?;
-    emit.send(NetEvent::Status("Connecting…".to_owned()));
+    emit.send(NetEvent::Status(t("Connecting…").to_owned()));
     let endpoint = Endpoint::bind(presets::N0).await.map_err(err)?;
     let addr = ticket.endpoint_addr().clone();
-    let conn = tokio::time::timeout(Duration::from_secs(40), endpoint.connect(addr, ALPN))
+    let connected = tokio::time::timeout(Duration::from_secs(40), endpoint.connect(addr.clone(), ALPN))
         .await
-        .map_err(|_| anyhow!("Could not reach the host. Are they still sharing?"))?
-        .map_err(err)?;
+        .map_err(|_| anyhow!(t("Could not reach the host. Are they still sharing?")))?;
+    let conn = match connected {
+        Ok(conn) => conn,
+        Err(e) => {
+            // Does it answer to the old version instead?
+            let old = endpoint.connect(addr, ALPN_0_1_0);
+            if let Ok(Ok(conn)) = tokio::time::timeout(Duration::from_secs(10), old).await {
+                conn.close(0u32.into(), b"version");
+                bail!(version_mismatch("0.1.0"));
+            }
+            return Err(err(e));
+        }
+    };
     let (mut send, mut recv) = conn.open_bi().await.map_err(err)?;
 
+    write_version(&mut send).await?;
+    let version = read_version(&mut recv).await?;
+    if version != VERSION {
+        conn.close(0u32.into(), b"version");
+        endpoint.close().await;
+        bail!(version_mismatch(&version));
+    }
     write_frame(&mut send, &Wire::Hello { name, color }).await?;
     let Wire::Challenge { nonce, needs_password } = read_frame(&mut recv).await? else {
         bail!("unexpected reply from host");
     };
     if needs_password && password.is_empty() {
-        bail!("This session needs a password.");
+        bail!(t("This session needs a password."));
     }
     let proof = *password_proof(&password, &nonce).as_bytes();
     write_frame(&mut send, &Wire::Auth { proof }).await?;
@@ -504,7 +594,7 @@ async fn guest_main(
     conn.close(0u32.into(), b"bye");
     endpoint.close().await;
     if lost {
-        bail!("The connection to the host was lost.");
+        bail!(t("The connection to the host was lost."));
     }
     Ok(())
 }

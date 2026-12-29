@@ -4,7 +4,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::{Language, t};
 use crate::keys::{Action, Keymap, Layout};
+use crate::canvas::Tool;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeChoice {
@@ -14,10 +16,9 @@ pub enum ThemeChoice {
 }
 
 /// Which system the interface is styled after.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Look {
     /// The app's own, with a touch of Windows 7.
-    #[default]
     Classic,
     Windows,
     Gtk,
@@ -25,11 +26,20 @@ pub enum Look {
 }
 
 impl Look {
+    /// The one that belongs to the system the app is running on.
+    pub const NATIVE: Look = if cfg!(target_os = "windows") {
+        Look::Windows
+    } else if cfg!(target_os = "macos") {
+        Look::Mac
+    } else {
+        Look::Gtk
+    };
+
     pub const ALL: [Look; 4] = [Look::Classic, Look::Windows, Look::Gtk, Look::Mac];
 
     pub fn name(self) -> &'static str {
         match self {
-            Look::Classic => "Classic",
+            Look::Classic => t("Classic"),
             Look::Windows => "Windows",
             Look::Gtk => "GTK (Linux)",
             Look::Mac => "macOS",
@@ -46,6 +56,10 @@ pub struct Settings {
     pub color: [u8; 3],
     pub theme: ThemeChoice,
     pub look: Look,
+    /// Has been through (or skipped) the setup at the first start.
+    pub welcomed: bool,
+    /// Language chosen by the user; `None` goes by the computer's.
+    pub language: Option<Language>,
     pub show_grid: bool,
     pub chat_open: bool,
     pub show_minimap: bool,
@@ -66,7 +80,11 @@ pub struct Settings {
     pub show_cursors: bool,
     /// Show what others are drawing before they let go of the mouse.
     pub show_drafts: bool,
+    /// Colours mixed by the user, newest first.
+    pub recent_colors: Vec<[u8; 3]>,
     pub keymap: Keymap,
+    /// Which new shortcuts these settings have been given already.
+    pub keymap_revision: u32,
     /// Keyboard layout chosen by the user; `None` goes by `seen_layout`.
     pub layout: Option<Layout>,
     /// Layout worked out from typing.
@@ -93,7 +111,9 @@ impl Default for Settings {
                 .unwrap_or_else(|_| "Guest".to_owned()),
             color: COLORS[pick],
             theme: ThemeChoice::System,
-            look: Look::Classic,
+            look: Look::NATIVE,
+            welcomed: false,
+            language: None,
             show_grid: false,
             chat_open: true,
             show_minimap: true,
@@ -106,7 +126,9 @@ impl Default for Settings {
             wheel_zooms: false,
             show_cursors: true,
             show_drafts: true,
+            recent_colors: Vec::new(),
             keymap: Keymap::default(),
+            keymap_revision: 1,
             layout: None,
             seen_layout: Layout::English,
             avatar: Vec::new(),
@@ -141,10 +163,17 @@ fn avatar_path() -> PathBuf {
 
 impl Settings {
     pub fn load() -> Self {
-        let mut settings: Settings = std::fs::read(settings_path())
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let saved: Option<serde_json::Value> =
+            std::fs::read(settings_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let old_keys = saved.as_ref().is_some_and(|v| v.get("keymap_revision").is_none());
+        // Settings from before there was a setup: not a first start.
+        let older = saved.as_ref().is_some_and(|v| v.get("welcomed").is_none());
+        let mut settings: Settings =
+            saved.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
+        settings.welcomed |= older;
+        if old_keys {
+            settings.keymap.introduce(Action::Tool(Tool::Fill));
+        }
         settings.avatar = std::fs::read(avatar_path()).unwrap_or_default();
         settings
     }
@@ -162,6 +191,7 @@ impl Settings {
 
     /// Make the interface look the way these settings say.
     pub fn apply(&self, ctx: &egui::Context) {
+        crate::i18n::set(self.language.unwrap_or_else(Language::of_computer));
         crate::theme::apply(ctx, self.theme, self.look);
         // The app handles Ctrl +/- itself, so that the size is remembered.
         ctx.options_mut(|o| o.zoom_with_keyboard = false);

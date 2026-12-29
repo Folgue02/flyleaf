@@ -12,6 +12,8 @@ use egui::{
 use egui_phosphor::regular as icons;
 
 use crate::book::{Book, Element, Kind, new_id};
+use crate::flood::{self, Barrier};
+use crate::i18n::t;
 use crate::keys::{Action, Keymap, Layout};
 use crate::theme::{self, Palette, font, page_font, pal};
 
@@ -21,6 +23,8 @@ pub enum Tool {
     Pan,
     Pen,
     Eraser,
+    /// The paint bucket.
+    Fill,
     Rect,
     Ellipse,
     Diamond,
@@ -42,7 +46,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const BASIC: [Tool; 4] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser];
+    pub const BASIC: [Tool; 5] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser, Tool::Fill];
     pub const SHAPES: [Tool; 7] = [
         Tool::Rect,
         Tool::Ellipse,
@@ -67,8 +71,9 @@ impl Tool {
         Tool::UiProgress,
     ];
 
-    /// The tools that sit directly on the toolbar, in display order.
-    pub const ALL: [Tool; 11] = [
+    /// The tools that sit directly on the toolbar, in the order they get their
+    /// default keys.
+    pub const ALL: [Tool; 12] = [
         Tool::Select,
         Tool::Pan,
         Tool::Pen,
@@ -80,32 +85,34 @@ impl Tool {
         Tool::Arrow,
         Tool::Text,
         Tool::Note,
+        Tool::Fill,
     ];
 
     pub fn name(self) -> &'static str {
         match self {
-            Tool::Select => "Select and move",
-            Tool::Pan => "Pan the page (or hold Space)",
-            Tool::Pen => "Pen",
-            Tool::Eraser => "Eraser",
-            Tool::Rect => "Rectangle",
-            Tool::Ellipse => "Ellipse",
-            Tool::Diamond => "Diamond",
-            Tool::Line => "Line",
-            Tool::Arrow => "Arrow",
-            Tool::Text => "Text",
-            Tool::Note => "Sticky note",
-            Tool::UiWindow => "Window",
-            Tool::UiButton => "Button",
-            Tool::UiInput => "Text field",
-            Tool::UiCheck => "Checkbox",
-            Tool::UiRadio => "Radio button",
-            Tool::UiToggle => "Toggle",
-            Tool::UiDropdown => "Dropdown",
-            Tool::UiSlider => "Slider",
-            Tool::UiProgress => "Progress bar",
-            Tool::UiTabs => "Tabs",
-            Tool::UiPanel => "Panel",
+            Tool::Select => t("Select and move"),
+            Tool::Pan => t("Pan the page (or hold Space)"),
+            Tool::Pen => t("Pen"),
+            Tool::Eraser => t("Eraser"),
+            Tool::Fill => t("Paint bucket"),
+            Tool::Rect => t("Rectangle"),
+            Tool::Ellipse => t("Ellipse"),
+            Tool::Diamond => t("Diamond"),
+            Tool::Line => t("Line"),
+            Tool::Arrow => t("Arrow"),
+            Tool::Text => t("Text"),
+            Tool::Note => t("Sticky note"),
+            Tool::UiWindow => t("Window"),
+            Tool::UiButton => t("Button"),
+            Tool::UiInput => t("Text field"),
+            Tool::UiCheck => t("Checkbox"),
+            Tool::UiRadio => t("Radio button"),
+            Tool::UiToggle => t("Toggle"),
+            Tool::UiDropdown => t("Dropdown"),
+            Tool::UiSlider => t("Slider"),
+            Tool::UiProgress => t("Progress bar"),
+            Tool::UiTabs => t("Tabs"),
+            Tool::UiPanel => t("Panel"),
         }
     }
 
@@ -123,6 +130,7 @@ impl Tool {
             Tool::Pan => icons::HAND,
             Tool::Pen => icons::PENCIL_SIMPLE,
             Tool::Eraser => icons::ERASER,
+            Tool::Fill => icons::PAINT_BUCKET,
             Tool::Rect => icons::RECTANGLE,
             Tool::Ellipse => icons::CIRCLE,
             Tool::Diamond => icons::DIAMOND,
@@ -221,14 +229,70 @@ enum MenuAction {
     EditText,
 }
 
+/// One part of how an element looks.
+#[derive(Clone, Copy)]
+pub enum Style {
+    Line(Color32),
+    Fill(Option<Color32>),
+    SeeThrough(bool),
+    Width(f32),
+}
+
+/// What the toolbar shows as the current style.
+pub struct ShownStyle {
+    pub line: Color32,
+    /// Without its see-through part.
+    pub fill: Option<Color32>,
+    pub see_through: bool,
+    pub width: f32,
+    /// Something selected can be filled.
+    pub fills_selection: bool,
+    pub can_see_through: bool,
+}
+
+/// How solid a see-through fill is, out of 255.
+const SEE_THROUGH: u8 = 102;
+
+/// A fill colour, solid or see-through.
+pub fn fill_ink(c: Color32, see_through: bool) -> Color32 {
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    Color32::from_rgba_unmultiplied(r, g, b, if see_through { SEE_THROUGH } else { 255 })
+}
+
+/// Ink that can be read on a note of this colour.
+pub fn note_ink(paper: Color32) -> Color32 {
+    let light = paper.r() as u32 * 299 + paper.g() as u32 * 587 + paper.b() as u32 * 114;
+    if light < 115_000 { Color32::from_rgb(0xF5, 0xF5, 0xF5) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) }
+}
+
+/// What a click with the paint bucket does.
+struct Pour {
+    /// The element that is coloured as a whole.
+    whole: Option<String>,
+    /// The area around the point; coloured by itself if there is no `whole`.
+    area: Option<flood::Area>,
+    /// Where the coloured area goes in the stack.
+    z: f64,
+}
+
+impl Pour {
+    fn works(&self, has_color: bool) -> bool {
+        self.whole.is_some() || (has_color && self.area.as_ref().is_some_and(|area| area.enclosed))
+    }
+}
+
 pub struct Canvas {
     pub tool: Tool,
+    /// The tool as of the last frame, to notice a switch.
+    last_tool: Tool,
     pub pan: Vec2,
     pub zoom: f32,
     pub selection: Vec<String>,
-    pub stroke: Color32,
-    pub fill: Option<Color32>,
-    pub width: f32,
+    stroke: Color32,
+    /// What the paint bucket holds; `None` takes fills away.
+    fill: Option<Color32>,
+    see_through: bool,
+    width: f32,
     pub font: f32,
     pub wheel_zooms: bool,
     pub double_click_text: bool,
@@ -243,17 +307,22 @@ pub struct Canvas {
     cache_rev: u64,
     textures: HashMap<String, Option<TextureHandle>>,
     last_rect: Rect,
+    /// The last thing found out for the bucket's cursor, and for which state
+    /// of which page.
+    poured: Option<(u64, String, Pour)>,
 }
 
 impl Default for Canvas {
     fn default() -> Self {
         Self {
             tool: Tool::Select,
+            last_tool: Tool::Select,
             pan: vec2(40.0, 40.0),
             zoom: 1.0,
             selection: Vec::new(),
             stroke: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            fill: None,
+            fill: Some(Color32::from_rgb(0xA5, 0xD8, 0xFF)),
+            see_through: false,
             width: 2.0,
             font: 16.0,
             wheel_zooms: false,
@@ -268,6 +337,7 @@ impl Default for Canvas {
             cache_rev: 0,
             textures: HashMap::new(),
             last_rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
+            poured: None,
         }
     }
 }
@@ -300,6 +370,183 @@ fn stroke_points(el: &Element) -> Vec<Pos2> {
     el.points.iter().map(|n| pos2(el.x + n[0] * el.w, el.y + n[1] * el.h)).collect()
 }
 
+/// Whether a freehand line can hold a fill of its own: its ends meet, or it is
+/// an area left by the paint bucket, which has no line at all.
+fn is_closed(el: &Element) -> bool {
+    if el.width == 0.0 {
+        return true;
+    }
+    let pts = stroke_points(el);
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return false };
+    let length: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    let gap = first.distance(*last);
+    pts.len() >= 4 && gap <= el.width * 1.5 + 4.0 && gap <= length * 0.15
+}
+
+/// The fill of an element, if it has one that shows.
+pub fn shown_fill(el: &Element) -> Option<Color32> {
+    el.fill.filter(|_| el.kind != Kind::Stroke || is_closed(el))
+}
+
+/// Whether nothing below shows through the inside of this element.
+fn is_solid(el: &Element) -> bool {
+    match el.kind {
+        Kind::Rect | Kind::Ellipse | Kind::Diamond | Kind::Stroke => {
+            shown_fill(el).is_some_and(|f| f.is_opaque())
+        }
+        Kind::Line | Kind::Arrow | Kind::Text => false,
+        _ => true,
+    }
+}
+
+/// The edge of an element, in page coordinates.
+fn edge_of(el: &Element) -> Vec<Pos2> {
+    let r = el.rect();
+    match el.kind {
+        Kind::Line | Kind::Arrow => vec![pos2(el.x, el.y), pos2(el.x + el.w, el.y + el.h)],
+        Kind::Stroke if el.width == 0.0 => stroke_points(el),
+        Kind::Stroke => smooth(&stroke_points(el)),
+        Kind::Ellipse => (0..64)
+            .map(|i| {
+                let (sin, cos) = (i as f32 / 64.0 * std::f32::consts::TAU).sin_cos();
+                r.center() + vec2(cos * r.width(), sin * r.height()) / 2.0
+            })
+            .collect(),
+        Kind::Diamond => rounded_polygon(
+            &[r.center_top(), r.right_center(), r.center_bottom(), r.left_center()],
+            corner(r),
+        ),
+        _ => rounded_polygon(
+            &[r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()],
+            corner(r),
+        ),
+    }
+}
+
+/// Whether a point is inside the outline, whose ends are taken as joined.
+fn winds_around(outline: &[Pos2], p: Pos2) -> bool {
+    let mut winding = 0;
+    for (i, a) in outline.iter().enumerate() {
+        let b = outline[(i + 1) % outline.len()];
+        if (a.y <= p.y) != (b.y <= p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if x > p.x {
+                winding += if b.y > a.y { 1 } else { -1 };
+            }
+        }
+    }
+    winding != 0
+}
+
+/// Whether the paint bucket works on this element.
+fn fillable(el: &Element) -> bool {
+    el.kind.takes_fill() || (el.kind == Kind::Stroke && is_closed(el))
+}
+
+/// Whether a point is inside what a fill would colour.
+fn inside(el: &Element, p: Pos2) -> bool {
+    let r = el.rect();
+    let from_middle = (p - r.center()) / (r.size() / 2.0).max(Vec2::splat(0.01));
+    match el.kind {
+        _ if !r.contains(p) => false,
+        Kind::Ellipse => from_middle.length() <= 1.0,
+        Kind::Diamond => from_middle.x.abs() + from_middle.y.abs() <= 1.0,
+        Kind::Stroke => winds_around(&stroke_points(el), p),
+        _ => true,
+    }
+}
+
+/// Colour the inside of a freehand outline: slices between the heights of its
+/// points, which never overlap, so see-through colours stay even.
+fn paint_inside(painter: &Painter, outline: &[Pos2], color: Color32) {
+    let mut heights: Vec<f32> = outline.iter().map(|p| p.y).collect();
+    heights.sort_by(f32::total_cmp);
+    heights.dedup_by(|a, b| *a - *b < 0.01);
+    // Every side with its upper end first, and whether it was going down.
+    let mut sides: Vec<(Pos2, Pos2, i32)> = (0..outline.len())
+        .map(|i| (outline[i], outline[(i + 1) % outline.len()]))
+        .map(|(a, b)| if a.y <= b.y { (a, b, 1) } else { (b, a, -1) })
+        .collect();
+    sides.sort_by(|a, b| a.0.y.total_cmp(&b.0.y));
+    let mut waiting = sides.into_iter().peekable();
+    let mut active: Vec<(Pos2, Pos2, i32)> = Vec::new();
+    let clip = painter.clip_rect();
+    let mut mesh = egui::Mesh::default();
+    let mut edges: Vec<(f32, f32, i32)> = Vec::new();
+    for band in heights.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        let middle = (top + bottom) / 2.0;
+        while let Some(side) = waiting.next_if(|side| side.0.y <= middle) {
+            active.push(side);
+        }
+        active.retain(|side| side.1.y > middle);
+        if bottom < clip.top() || top > clip.bottom() {
+            continue;
+        }
+        edges.clear();
+        for (a, b, turn) in &active {
+            let x = |y: f32| a.x + ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0) * (b.x - a.x);
+            edges.push((x(top), x(bottom), *turn));
+        }
+        edges.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+        let mut winding = 0;
+        let mut left = (0.0, 0.0);
+        for &(x_top, x_bottom, turn) in &edges {
+            if winding == 0 {
+                left = (x_top, x_bottom);
+            }
+            winding += turn;
+            if winding == 0 {
+                let first = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pos2(left.0, top), color);
+                mesh.colored_vertex(pos2(x_top, top), color);
+                mesh.colored_vertex(pos2(left.1, bottom), color);
+                mesh.colored_vertex(pos2(x_bottom, bottom), color);
+                mesh.add_triangle(first, first + 1, first + 2);
+                mesh.add_triangle(first + 1, first + 2, first + 3);
+            }
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// The bucket beside the cross of the paint bucket's cursor, with a drop of its
+/// colour. Faded where there is nothing to fill; a struck-out drop takes fills
+/// away.
+fn paint_bucket(ctx: &egui::Context, at: Pos2, color: Option<Color32>, works: bool) {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("bucket-cursor"));
+    let mut painter = ctx.layer_painter(layer);
+    if !works {
+        painter.multiply_opacity(0.45);
+    }
+    let dark = Color32::from_rgb(0x20, 0x20, 0x20);
+    let spot = |x: f32, y: f32| at + vec2(30.0, 34.0) + vec2(x, y);
+    // Dark lines inside a white rim show up on any page.
+    let rim = Stroke::new(3.5, Color32::WHITE);
+    let line = Stroke::new(1.4, dark);
+
+    let pot = vec![spot(-11.0, -23.0), spot(-1.5, -12.5), spot(-11.0, -3.5), spot(-20.5, -13.0)];
+    let handle = [spot(-17.5, -22.5), spot(-11.0, -15.5)];
+    let drop: Vec<Pos2> = std::iter::once(spot(0.0, -10.5))
+        .chain((0..=10).map(|i| {
+            let angle = (-20.0 + 22.0 * i as f32).to_radians();
+            spot(3.6 * angle.cos(), -3.6 + 3.6 * angle.sin())
+        }))
+        .collect();
+
+    painter.add(Shape::closed_line(pot.clone(), rim));
+    painter.line_segment(handle, rim);
+    painter.add(Shape::closed_line(drop.clone(), rim));
+    painter.add(Shape::convex_polygon(pot, Color32::WHITE, line));
+    painter.line_segment(handle, line);
+    painter.circle_filled(handle[1], 1.8, dark);
+    painter.add(Shape::convex_polygon(drop, color.unwrap_or(Color32::WHITE), line));
+    if color.is_none() {
+        let red = Stroke::new(1.6, Color32::from_rgb(0xD8, 0x4A, 0x38));
+        painter.line_segment([spot(-4.0, 0.5), spot(4.0, -8.5)], red);
+    }
+}
+
 fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
     match el.kind {
         Kind::Line | Kind::Arrow => {
@@ -314,6 +561,7 @@ fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
             }
             let pts = stroke_points(el);
             pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach)
+                || (shown_fill(el).is_some() && winds_around(&pts, p))
         }
         _ => el.rect().expand(tol).contains(p),
     }
@@ -417,6 +665,129 @@ impl Canvas {
         self.elements.iter().rev().find(|e| hit(e, p, tol)).map(|e| e.id.clone())
     }
 
+    /// What the paint bucket would fill here: the innermost outline around the
+    /// point that is not hidden behind something solid.
+    fn fill_target(&self, p: Pos2) -> Option<&Element> {
+        let mut best: Option<&Element> = None;
+        for el in self.elements.iter().rev().filter(|el| inside(el, p)) {
+            if fillable(el) && best.is_none_or(|b| el.rect().area() < b.rect().area()) {
+                best = Some(el);
+            }
+            if is_solid(el) {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Work out what a click with the paint bucket does. `None` when the point
+    /// is on a line or on something that takes no paint.
+    fn plan_pour(&self, p: Pos2) -> Option<Pour> {
+        let target = self.fill_target(p);
+        if let Some(el) = target.filter(|el| el.kind == Kind::Note || el.kind.is_widget()) {
+            return Some(Pour { whole: Some(el.id.clone()), area: None, z: 0.0 });
+        }
+        // What is being painted on, if not the page itself.
+        let ground = self.elements.iter().rposition(|el| is_solid(el) && inside(el, p));
+        if ground.is_some_and(|i| self.elements[i].kind.is_widget() && !self.elements[i].kind.takes_fill()) {
+            return None;
+        }
+        let limit = ground.map(|i| edge_of(&self.elements[i]));
+        let mut barriers = Vec::new();
+        for (i, el) in self.elements.iter().enumerate().skip(ground.unwrap_or(0)) {
+            let unlined = el.kind == Kind::Text || (el.kind == Kind::Stroke && el.width == 0.0);
+            if unlined {
+                continue;
+            }
+            let mut line = edge_of(el);
+            if !matches!(el.kind, Kind::Line | Kind::Arrow | Kind::Stroke) {
+                line.extend(line.first().copied());
+            }
+            let below = ground == Some(i);
+            barriers.push(Barrier { line, width: el.width.max(0.5), below });
+        }
+        let Some(area) = flood::area_at(p, &barriers, limit.as_deref()) else {
+            // Too small a shape to find room in, or right on its line.
+            let shape = target.filter(|el| el.kind != Kind::Stroke)?;
+            return Some(Pour { whole: Some(shape.id.clone()), area: None, z: 0.0 });
+        };
+        // Colour the shape itself when nothing divides it, so that the fill
+        // stays with it when it is moved.
+        let whole = target.filter(|el| {
+            let tolerance = if el.kind == Kind::Stroke { 0.02 } else { 0.05 };
+            area.enclosed && area.is_inside_of(&edge_of(el), tolerance)
+        });
+        // Directly on the ground, below the lines around the area.
+        let z = match ground {
+            Some(i) => {
+                let z = self.elements[i].z;
+                self.elements.get(i + 1).map_or(z + 1.0, |next| (z + next.z) / 2.0)
+            }
+            None => self.elements.first().map_or(0.0, |el| el.z - 1.0),
+        };
+        let whole = whole.map(|el| el.id.clone());
+        let area = if area.enclosed && whole.is_none() {
+            area.refined(p, &barriers, limit.as_deref())
+        } else {
+            area
+        };
+        Some(Pour { whole, area: Some(area), z })
+    }
+
+    /// Whether the paint bucket does something here, for its cursor.
+    fn can_pour(&mut self, p: Pos2, still: bool) -> bool {
+        let same_page = |known: &(u64, String, Pour)| known.0 == self.cache_rev && known.1 == self.cache_page;
+        let known = self.poured.as_ref().filter(|known| same_page(known));
+        if let Some((_, _, pour)) = known {
+            if pour.area.as_ref().is_some_and(|area| area.contains(p)) {
+                return pour.works(self.fill.is_some());
+            }
+        }
+        // Finding out takes a moment, so not while the pointer is on its way.
+        if !still {
+            return true;
+        }
+        let Some(pour) = self.plan_pour(p) else { return false };
+        let works = pour.works(self.fill.is_some());
+        self.poured = Some((self.cache_rev, self.cache_page.clone(), pour));
+        works
+    }
+
+    /// Empty the paint bucket at a point.
+    fn pour(&mut self, book: &mut Book, page: &str, at: Pos2) {
+        let Some(pour) = self.plan_pour(at) else { return };
+        if let Some(mut el) = pour.whole.as_ref().and_then(|id| self.find(id)).cloned() {
+            let see_through = self.see_through && el.kind != Kind::Note;
+            let fill = self.fill.map(|c| fill_ink(c, see_through));
+            if el.fill == fill {
+                return;
+            }
+            if fill.is_none() && el.kind == Kind::Stroke && el.width == 0.0 {
+                // Nothing is left of an area without its paint.
+                book.delete_element(page, &el.id);
+            } else {
+                el.fill = fill;
+                book.put_element(page, &el);
+            }
+            self.commit(book, page);
+            return;
+        }
+        let (Some(color), Some(area)) = (self.fill, pour.area.filter(|area| area.enclosed)) else { return };
+        let outline = area.outline();
+        if outline.len() < 3 {
+            return;
+        }
+        let mut el = self.stroke_element(&outline);
+        el.width = 0.0;
+        el.stroke = color;
+        el.fill = Some(fill_ink(color, self.see_through));
+        el.z = pour.z;
+        el.parent = self.container_at(&el, &[]);
+        book.put_element(page, &el);
+        self.commit(book, page);
+        self.fix_stacking(book, page);
+    }
+
     /// Centre of what is currently on screen, in page coordinates.
     pub fn view_center(&self) -> Pos2 {
         let c = self.last_rect.size() / 2.0 - self.pan;
@@ -434,22 +805,66 @@ impl Canvas {
         self.pan = vec2(40.0, 40.0);
     }
 
-    /// Apply the current stroke / fill / width to the selection.
-    pub fn apply_style(&mut self, book: &mut Book, page: &str) {
-        if self.selection.is_empty() {
-            return;
-        }
-        for id in self.selection.clone() {
-            if let Some(mut el) = self.find(&id).cloned() {
-                el.stroke = self.stroke;
-                el.width = self.width;
-                if !matches!(el.kind, Kind::Stroke | Kind::Line | Kind::Arrow | Kind::Text) {
-                    el.fill = self.fill;
+    /// The colours and thickness to show in the toolbar: those of what is
+    /// selected, or else what the next element will get.
+    pub fn shown_style(&self) -> ShownStyle {
+        let picked: Vec<&Element> = self.selection.iter().filter_map(|id| self.find(id)).collect();
+        let mut shown = ShownStyle {
+            line: self.stroke,
+            fill: self.fill,
+            see_through: self.see_through,
+            width: self.width,
+            fills_selection: false,
+            can_see_through: true,
+        };
+        if let Some(first) = picked.first() {
+            shown.line = first.stroke;
+            shown.width = first.width;
+            if let Some(el) = picked.iter().find(|e| fillable(e)) {
+                shown.fills_selection = true;
+                shown.can_see_through = picked.iter().any(|e| fillable(e) && e.kind != Kind::Note);
+                shown.fill = el.fill.map(|c| fill_ink(c, false));
+                if let Some(fill) = el.fill {
+                    shown.see_through = !fill.is_opaque();
                 }
-                book.put_element(page, &el);
             }
         }
-        self.commit(book, page);
+        shown
+    }
+
+    /// Change one part of the style, for what is selected and for what is
+    /// drawn next. The rest of what is selected stays as it is.
+    pub fn set_style(&mut self, book: &mut Book, page: Option<&str>, style: Style) {
+        match style {
+            Style::Line(color) => self.stroke = color,
+            Style::Fill(color) => self.fill = color,
+            Style::SeeThrough(on) => self.see_through = on,
+            Style::Width(width) => self.width = width,
+        }
+        let Some(page) = page else { return };
+        let mut changed = false;
+        for id in &self.selection {
+            let Some(mut el) = self.find(id).cloned() else { continue };
+            // A note is paper: always solid.
+            let note = el.kind == Kind::Note;
+            match style {
+                Style::Line(color) => el.stroke = color,
+                Style::Width(width) => el.width = width,
+                Style::Fill(color) if fillable(&el) => {
+                    let see_through = el.fill.map_or(self.see_through, |f| !f.is_opaque());
+                    el.fill = color.map(|c| fill_ink(c, see_through && !note));
+                }
+                Style::SeeThrough(on) if fillable(&el) && !note => {
+                    el.fill = el.fill.map(|c| fill_ink(c, on));
+                }
+                Style::Fill(_) | Style::SeeThrough(_) => continue,
+            }
+            book.put_element(page, &el);
+            changed = true;
+        }
+        if changed {
+            self.commit(book, page);
+        }
     }
 
     pub fn delete_selection(&mut self, book: &mut Book, page: &str) {
@@ -610,6 +1025,7 @@ impl Canvas {
         if !copies.is_empty() {
             self.commit(book, page);
             self.selection = copies;
+            self.tool = Tool::Select;
         }
     }
 
@@ -644,7 +1060,6 @@ impl Canvas {
         el.z = self.top_z();
         el.fill = match kind {
             Kind::Note => Some(Color32::from_rgb(0xFF, 0xF2, 0xA8)),
-            Kind::Rect | Kind::Ellipse | Kind::Diamond => self.fill,
             _ => None,
         };
         el.text = default_text(kind).to_owned();
@@ -963,6 +1378,7 @@ impl Canvas {
         }
         if all {
             self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
+            self.tool = Tool::Select;
         }
         if esc {
             self.selection.clear();
@@ -974,6 +1390,17 @@ impl Canvas {
                 Action::Delete => self.delete_selection(book, page),
             }
         }
+        self.settle_tool();
+    }
+
+    /// Let go of what is selected when a drawing tool is picked up. Otherwise
+    /// it would stay outlined, and choosing a colour to draw with would change
+    /// it too.
+    fn settle_tool(&mut self) {
+        if self.tool != self.last_tool && !matches!(self.tool, Tool::Select | Tool::Pan) {
+            self.selection.clear();
+        }
+        self.last_tool = self.tool;
     }
 
     /// Draw the page and handle all interaction with it.
@@ -994,6 +1421,7 @@ impl Canvas {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
         self.last_rect = rect;
+        self.settle_tool();
 
         if self.cache_page != page {
             self.selection.clear();
@@ -1043,7 +1471,20 @@ impl Canvas {
 
         if resp.hovered() || resp.dragged() {
             let hover = resp.hover_pos().map(|s| view.w(s));
-            ctx.set_cursor_icon(self.cursor_icon(&resp, panning, hover, tol));
+            let icon = self.cursor_icon(&resp, panning, hover, tol);
+            // The cross marks the point; the bucket beside it is drawn here,
+            // as systems have none among their cursors.
+            if self.tool == Tool::Fill && icon == CursorIcon::Crosshair {
+                if let Some(at) = resp.hover_pos() {
+                    let still = ctx.input(|i| i.pointer.delta() == Vec2::ZERO);
+                    if !still {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                    }
+                    let works = self.can_pour(view.w(at), still);
+                    paint_bucket(&ctx, at, self.fill.map(|c| adapt(c, p.dark)), works);
+                }
+            }
+            ctx.set_cursor_icon(icon);
         }
 
         // ----------------------------------------------------------- tools
@@ -1052,11 +1493,15 @@ impl Canvas {
             if resp.drag_started_by(PointerButton::Primary) {
                 let origin = ctx.input(|i| i.pointer.press_origin());
                 if let Some(start) = origin.map(|s| view.w(s)).or(pointer_w) {
+                    // A hand that moves while clicking still means a click.
+                    if self.tool == Tool::Fill {
+                        self.pour(book, page, start);
+                    }
                     self.drag = match self.tool {
                         Tool::Select => self.begin_select_drag(start, tol, shift),
                         Tool::Pen => Drag::Draw(vec![start]),
                         Tool::Eraser => Drag::Erase { any: false },
-                        Tool::Text | Tool::Pan => Drag::None,
+                        Tool::Text | Tool::Pan | Tool::Fill => Drag::None,
                         _ => Drag::Shape { start, cur: start },
                     };
                 }
@@ -1147,6 +1592,7 @@ impl Canvas {
                                 self.commit(book, page);
                             }
                         }
+                        Tool::Fill => self.pour(book, page, at),
                         Tool::Pan => {}
                         tool => {
                             if let Some(kind) = tool.kind() {
@@ -1182,8 +1628,12 @@ impl Canvas {
         if resp.secondary_clicked() {
             if let Some(at) = resp.interact_pointer_pos().map(|s| view.w(s)) {
                 match self.hit_test(at, tol) {
-                    Some(id) if !self.selection.contains(&id) => self.selection = vec![id],
-                    Some(_) => {}
+                    Some(id) => {
+                        if !self.selection.contains(&id) {
+                            self.selection = vec![id];
+                        }
+                        self.tool = Tool::Select;
+                    }
                     None => self.selection.clear(),
                 }
             }
@@ -1193,26 +1643,26 @@ impl Canvas {
             let single_text = self.selection.len() == 1
                 && self.find(&self.selection[0]).is_some_and(|e| e.kind.has_text());
             resp.context_menu(|ui| {
-                if single_text && ui.button("Edit text").clicked() {
+                if single_text && ui.button(t("Edit text")).clicked() {
                     action = Some(MenuAction::EditText);
                     ui.close();
                 }
-                if ui.button("Bring to front").clicked() {
+                if ui.button(t("Bring to front")).clicked() {
                     action = Some(MenuAction::Front);
                     ui.close();
                 }
-                if ui.button("Send to back").clicked() {
+                if ui.button(t("Send to back")).clicked() {
                     action = Some(MenuAction::Back);
                     ui.close();
                 }
-                if ui.button("Duplicate").clicked() {
+                if ui.button(t("Duplicate")).clicked() {
                     action = Some(MenuAction::Duplicate);
                     ui.close();
                 }
                 ui.separator();
                 let key = self.keymap.key_of(Action::Delete).map(|k| self.layout.label(k));
-                let hint = key.unwrap_or_else(|| "Del".to_owned());
-                if ui.add(egui::Button::new("Delete").shortcut_text(hint)).clicked() {
+                let hint = key.unwrap_or_else(|| t("Del").to_owned());
+                if ui.add(egui::Button::new(t("Delete")).shortcut_text(hint)).clicked() {
                     action = Some(MenuAction::Delete);
                     ui.close();
                 }
@@ -1330,9 +1780,8 @@ impl Canvas {
         match &self.drag {
             Drag::Draw(points) => {
                 let pts: Vec<Pos2> = points.iter().map(|w| view.s(*w)).collect();
-                let pts = smooth(&pts);
                 let color = adapt(self.stroke, p.dark);
-                painter.add(Shape::line(pts, Stroke::new((self.width * view.zoom).max(0.5), color)));
+                paint_pencil(&painter, &pts, (self.width * view.zoom).max(0.5), color);
             }
             Drag::Shape { start, cur } => {
                 if let Some(kind) = self.tool.kind() {
@@ -1635,7 +2084,7 @@ fn paint_element(
     }
     let zoom = view.zoom;
     let ink = adapt(el.stroke, p.dark);
-    let fill = el.fill.map(|c| adapt(c, p.dark));
+    let fill = shown_fill(el).map(|c| adapt(c, p.dark));
     let line = Stroke::new((el.width * zoom).max(0.5), ink);
     let size = (el.font * zoom).clamp(1.0, 300.0);
     let text = if skip_text { "" } else { el.text.as_str() };
@@ -1677,8 +2126,15 @@ fn paint_element(
         }
         Kind::Stroke => {
             let pts: Vec<Pos2> = stroke_points(el).into_iter().map(|w| view.s(w)).collect();
-            if pts.len() >= 2 {
-                painter.add(Shape::line(smooth(&pts), line));
+            if let Some(fill) = fill {
+                if el.width == 0.0 {
+                    paint_inside(painter, &pts, fill);
+                } else {
+                    paint_inside(painter, &smooth(&pts), fill);
+                }
+            }
+            if el.width > 0.0 {
+                paint_pencil(painter, &pts, line.width, line.color);
             }
         }
         Kind::Text => {
@@ -1694,10 +2150,10 @@ fn paint_element(
             painter.rect_filled(r, round, paper);
             let pad = r.shrink(8.0 * zoom);
             if !text.is_empty() && size >= 3.0 {
-                let dark_ink = Color32::from_rgb(0x2B, 0x2B, 0x2B);
+                let text_ink = note_ink(paper);
                 let galley =
-                    painter.layout(text.to_owned(), page_font(size), dark_ink, pad.width().max(10.0));
-                painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, dark_ink);
+                    painter.layout(text.to_owned(), page_font(size), text_ink, pad.width().max(10.0));
+                painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, text_ink);
             }
         }
         Kind::Image => match texture {
@@ -1859,13 +2315,13 @@ pub fn widget_preview(painter: &Painter, area: Rect, tool: Tool, p: &Palette) {
 
 fn default_text(kind: Kind) -> &'static str {
     match kind {
-        Kind::UiWindow => "Window",
-        Kind::UiButton => "Button",
-        Kind::UiCheck => "Checkbox",
-        Kind::UiRadio => "Option",
-        Kind::UiToggle => "Setting",
-        Kind::UiDropdown => "Choose…",
-        Kind::UiTabs => "Tab 1, Tab 2, Tab 3",
+        Kind::UiWindow => t("Window"),
+        Kind::UiButton => t("Button"),
+        Kind::UiCheck => t("Checkbox"),
+        Kind::UiRadio => t("Option"),
+        Kind::UiToggle => t("Setting"),
+        Kind::UiDropdown => t("Choose…"),
+        Kind::UiTabs => t("Tab 1, Tab 2, Tab 3"),
         _ => "",
     }
 }
@@ -1895,7 +2351,7 @@ fn paint_cursor(painter: &Painter, at: Pos2, name: &str, color: Color32) {
 /// Round off a polyline (in screen space) with a Catmull-Rom spline. Only
 /// segments long enough to look angular get extra points, so this costs
 /// nothing in storage and little at paint time.
-fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
+pub fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
     if pts.len() < 3 {
         return pts.to_vec();
     }
@@ -1920,6 +2376,13 @@ fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
         }
     }
     out
+}
+
+/// Paint a freehand line.
+fn paint_pencil(painter: &Painter, pts: &[Pos2], width: f32, color: Color32) {
+    if pts.len() >= 2 {
+        painter.add(Shape::line(smooth(pts), Stroke::new(width, color)));
+    }
 }
 
 impl Canvas {

@@ -12,6 +12,7 @@ use egui::{
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+use crate::i18n::t;
 use crate::settings::{Look, ThemeChoice};
 
 /// A two-band "glass" gradient with an outer border and an inner highlight.
@@ -551,6 +552,13 @@ pub fn button(ui: &mut Ui, text: &str) -> Response {
     button_ex(ui, text, false, vec2(76.0, 24.0))
 }
 
+/// The main button of a window, coloured in the native looks.
+pub fn main_button(ui: &mut Ui, text: &str) -> Response {
+    let p = pal(ui);
+    let fill = (p.look != Look::Classic).then_some(p.primary);
+    push_button(ui, text, false, vec2(76.0, p.row_height), fill)
+}
+
 /// Compact button used inside bars.
 pub fn bar_button(ui: &mut Ui, text: &str) -> Response {
     button_ex(ui, text, false, vec2(0.0, 24.0))
@@ -660,25 +668,67 @@ pub fn icon_tool_button(
     response
 }
 
+/// A sample of a colour. See-through ones show squares behind them, `None`
+/// a slash.
+fn paint_sample(painter: &Painter, rect: Rect, color: Option<Color32>, p: &Palette) {
+    painter.rect_filled(rect, 2, p.input_bg);
+    match color {
+        Some(c) => {
+            if !c.is_opaque() {
+                let half = rect.size() / 2.0;
+                let dark = Color32::from_gray(130);
+                painter.rect_filled(Rect::from_min_size(rect.min, half), 0, dark);
+                painter.rect_filled(Rect::from_min_size(rect.center(), half), 0, dark);
+            }
+            painter.rect_filled(rect, 2, c);
+        }
+        None => {
+            let line = Stroke::new(1.5, rgb(0xD8_4A_38));
+            painter.line_segment([rect.left_bottom(), rect.right_top()], line);
+        }
+    }
+    painter.rect_stroke(rect, 2, Stroke::new(1.0, p.border), StrokeKind::Inside);
+}
+
+/// Toolbar button that opens a palette: icon, name, the current colour and a
+/// small arrow.
+pub fn color_button(ui: &mut Ui, icon: &str, name: &str, color: Option<Color32>, open: bool) -> Response {
+    let p = pal(ui);
+    let enabled = ui.is_enabled();
+    let ink = if enabled { p.text } else { p.text_weak };
+    let label = ui.painter().layout_no_wrap(format!("{icon} {name}"), font(13.0), ink);
+    let size = vec2(label.size().x + 54.0, 24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let g = if !enabled {
+            &p.btn_off
+        } else if response.is_pointer_button_down_on() || open {
+            &p.btn_down
+        } else if response.hovered() || response.has_focus() {
+            &p.btn_hot
+        } else {
+            &p.btn
+        };
+        paint_glass(ui.painter(), rect, g);
+        let y = rect.center().y;
+        ui.painter().galley(Pos2::new(rect.left() + 8.0, y - label.size().y / 2.0), label, ink);
+        let sample = Rect::from_center_size(Pos2::new(rect.right() - 29.0, y), Vec2::splat(14.0));
+        if enabled {
+            paint_sample(ui.painter(), sample, color, p);
+        }
+        let arrow = Pos2::new(rect.right() - 11.0, y);
+        ui.painter().text(arrow, Align2::CENTER_CENTER, egui_phosphor::regular::CARET_DOWN, font(10.0), ink);
+    }
+    response
+}
+
 /// Colour swatch button. `None` paints the "no fill" slash.
 pub fn swatch(ui: &mut Ui, color: Option<Color32>, selected: bool, tip: &str) -> Response {
     let p = pal(ui);
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
     if ui.is_rect_visible(rect) {
         let inner = rect.shrink(2.0);
-        match color {
-            Some(c) => {
-                ui.painter().rect_filled(inner, 2, c);
-            }
-            None => {
-                ui.painter().rect_filled(inner, 2, p.input_bg);
-                ui.painter().line_segment(
-                    [inner.left_bottom(), inner.right_top()],
-                    Stroke::new(1.5, rgb(0xD8_4A_38)),
-                );
-            }
-        }
-        ui.painter().rect_stroke(inner, 2, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        paint_sample(ui.painter(), inner, color, p);
         if selected || response.hovered() {
             let c = if selected { p.accent } else { p.sel_border };
             ui.painter().rect_stroke(rect, 3, Stroke::new(1.5, c), StrokeKind::Inside);
@@ -794,7 +844,7 @@ impl Avatars {
 /// the user cancels.
 pub fn pick_square_picture() -> Option<anyhow::Result<Vec<u8>>> {
     let path = rfd::FileDialog::new()
-        .add_filter("Pictures", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
+        .add_filter(t("Pictures"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
         .pick_file()?;
     Some(std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| make_avatar(&bytes)))
 }
@@ -839,6 +889,50 @@ pub fn bar_separator(ui: &mut Ui) {
     ui.painter().vline(x + 0.5, rect.y_range(), Stroke::new(1.0, p.input_bg.gamma_multiply(0.5)));
 }
 
+/// The button in a dialog's title bar that closes it. Returns whether it was
+/// clicked.
+fn close_button(ui: &Ui, bar: Rect, p: &Palette) -> bool {
+    let y = bar.center().y;
+    let (x_at, x_size) = match p.look {
+        Look::Classic => (bar.right() - 20.0, vec2(28.0, 18.0)),
+        Look::Windows => (bar.right() - 21.0, vec2(42.0, bar.height())),
+        Look::Gtk => (bar.right() - 20.0, Vec2::splat(24.0)),
+        Look::Mac => (bar.left() + 16.0, Vec2::splat(16.0)),
+    };
+    let x_rect = Rect::from_center_size(Pos2::new(x_at, y), x_size);
+    let x = ui.interact(x_rect, ui.scope_id().with("close"), Sense::click());
+    let c = x_rect.center();
+    let hot = x.hovered();
+    let (xc, d) = match p.look {
+        Look::Classic => {
+            if hot {
+                ui.painter().rect_filled(x_rect, 3, p.danger);
+            }
+            (if hot { Color32::WHITE } else { p.title_text }, 4.0)
+        }
+        Look::Windows => {
+            if hot {
+                let ne = p.window_round.saturating_sub(1);
+                ui.painter().rect_filled(x_rect, CornerRadius { ne, ..CornerRadius::ZERO }, p.danger);
+            }
+            (if hot { Color32::WHITE } else { p.title_text }, 4.5)
+        }
+        Look::Gtk => {
+            let fill = if hot { p.btn_down.top0 } else { p.btn_hot.top0 };
+            ui.painter().circle_filled(c, 12.0, fill);
+            (p.title_text, 3.5)
+        }
+        Look::Mac => {
+            ui.painter().circle_filled(c, 6.0, rgb(0xFF5F57));
+            // The cross only shows under the pointer.
+            (if hot { rgb(0x7A1410) } else { Color32::TRANSPARENT }, 2.5)
+        }
+    };
+    ui.painter().line_segment([c + vec2(-d, -d), c + vec2(d, d)], Stroke::new(1.5, xc));
+    ui.painter().line_segment([c + vec2(-d, d), c + vec2(d, -d)], Stroke::new(1.5, xc));
+    x.clicked()
+}
+
 /// A modal dialog with a title bar in the style of the current look.
 /// Returns the closure's value and whether the user asked to close it.
 pub fn dialog<R>(
@@ -846,6 +940,29 @@ pub fn dialog<R>(
     id: &str,
     title: &str,
     width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (R, bool) {
+    any_dialog(ctx, id, title, width, true, add_contents)
+}
+
+/// A dialog without a close button, that Escape and clicks beside it do not
+/// close either. It has to offer its own way out.
+pub fn fixed_dialog<R>(
+    ctx: &Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    any_dialog(ctx, id, title, width, false, add_contents).0
+}
+
+fn any_dialog<R>(
+    ctx: &Context,
+    id: &str,
+    title: &str,
+    width: f32,
+    closable: bool,
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
     let p = pal_ctx(ctx);
@@ -871,44 +988,7 @@ pub fn dialog<R>(
             Look::Gtk | Look::Mac => (bar.center(), Align2::CENTER_CENTER),
         };
         ui.painter().text(at, align, title, font(13.0), p.title_text);
-        let (x_at, x_size) = match p.look {
-            Look::Classic => (bar.right() - 20.0, vec2(28.0, 18.0)),
-            Look::Windows => (bar.right() - 21.0, vec2(42.0, bar.height())),
-            Look::Gtk => (bar.right() - 20.0, Vec2::splat(24.0)),
-            Look::Mac => (bar.left() + 16.0, Vec2::splat(16.0)),
-        };
-        let x_rect = Rect::from_center_size(Pos2::new(x_at, y), x_size);
-        let x = ui.interact(x_rect, ui.scope_id().with("close"), Sense::click());
-        let c = x_rect.center();
-        let hot = x.hovered();
-        let (xc, d) = match p.look {
-            Look::Classic => {
-                if hot {
-                    ui.painter().rect_filled(x_rect, 3, p.danger);
-                }
-                (if hot { Color32::WHITE } else { p.title_text }, 4.0)
-            }
-            Look::Windows => {
-                if hot {
-                    let ne = p.window_round.saturating_sub(1);
-                    ui.painter().rect_filled(x_rect, CornerRadius { ne, ..CornerRadius::ZERO }, p.danger);
-                }
-                (if hot { Color32::WHITE } else { p.title_text }, 4.5)
-            }
-            Look::Gtk => {
-                let fill = if hot { p.btn_down.top0 } else { p.btn_hot.top0 };
-                ui.painter().circle_filled(c, 12.0, fill);
-                (p.title_text, 3.5)
-            }
-            Look::Mac => {
-                ui.painter().circle_filled(c, 6.0, rgb(0xFF5F57));
-                // The cross only shows under the pointer.
-                (if hot { rgb(0x7A1410) } else { Color32::TRANSPARENT }, 2.5)
-            }
-        };
-        ui.painter().line_segment([c + vec2(-d, -d), c + vec2(d, d)], Stroke::new(1.5, xc));
-        ui.painter().line_segment([c + vec2(-d, d), c + vec2(d, -d)], Stroke::new(1.5, xc));
-        if x.clicked() {
+        if closable && close_button(ui, bar, p) {
             close = true;
         }
         Frame::new()
@@ -926,8 +1006,9 @@ pub fn dialog<R>(
 }
 
 /// Right-aligned OK / Cancel style row. Returns the index of the clicked
-/// label. The first label is the main action: the native looks colour it, and
-/// GTK and macOS put it at the far right.
+/// label. Labels are given in English and shown translated. The first one is
+/// the main action: the native looks colour it, and GTK and macOS put it at the
+/// far right.
 pub fn dialog_buttons(ui: &mut Ui, labels: &[&str]) -> Option<usize> {
     let p = pal(ui);
     let mut clicked = None;
@@ -950,7 +1031,7 @@ pub fn dialog_buttons(ui: &mut Ui, labels: &[&str]) -> Option<usize> {
             } else {
                 Some(p.primary)
             };
-            if push_button(ui, label, false, vec2(76.0, p.row_height), fill).clicked() {
+            if push_button(ui, t(label), false, vec2(76.0, p.row_height), fill).clicked() {
                 clicked = Some(i);
             }
         }

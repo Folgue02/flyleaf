@@ -36,7 +36,8 @@ fn one_line(text: &str) -> String {
 }
 
 fn hex(c: egui::Color32) -> String {
-    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+    let [r, g, b, _] = c.to_srgba_unmultiplied();
+    format!("#{r:02X}{g:02X}{b:02X}")
 }
 
 /// How an element is referred to from elsewhere, such as an arrow's end.
@@ -107,6 +108,9 @@ fn describe(el: &Element, els: &[Element]) -> String {
     if !el.kind.is_widget() && !matches!(el.kind, Kind::Image | Kind::Note | Kind::Text) {
         if let Some(fill) = el.fill {
             let _ = write!(out, ", fill {}", hex(fill));
+            if !fill.is_opaque() {
+                out.push_str(" (see-through)");
+            }
         }
     }
     out
