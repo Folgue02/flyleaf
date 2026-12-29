@@ -15,10 +15,9 @@ pub enum ThemeChoice {
 }
 
 /// Which system the interface is styled after.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Look {
     /// The app's own, with a touch of Windows 7.
-    #[default]
     Classic,
     Windows,
     Gtk,
@@ -26,6 +25,15 @@ pub enum Look {
 }
 
 impl Look {
+    /// The one that belongs to the system the app is running on.
+    pub const NATIVE: Look = if cfg!(target_os = "windows") {
+        Look::Windows
+    } else if cfg!(target_os = "macos") {
+        Look::Mac
+    } else {
+        Look::Gtk
+    };
+
     pub const ALL: [Look; 4] = [Look::Classic, Look::Windows, Look::Gtk, Look::Mac];
 
     pub fn name(self) -> &'static str {
@@ -98,7 +106,7 @@ impl Default for Settings {
                 .unwrap_or_else(|_| "Guest".to_owned()),
             color: COLORS[pick],
             theme: ThemeChoice::System,
-            look: Look::Classic,
+            look: Look::NATIVE,
             welcomed: false,
             language: None,
             show_grid: false,
