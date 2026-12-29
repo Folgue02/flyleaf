@@ -11,6 +11,7 @@ use egui::{Color32, Rect, pos2, vec2};
 use resvg::{tiny_skia, usvg};
 
 use crate::book::{Book, Element, Kind};
+use crate::i18n::t;
 
 /// Longest side of a rendered page, in pixels. Large enough to read labels,
 /// small enough for an assistant to take in whole.
@@ -25,7 +26,8 @@ fn esc(text: &str) -> String {
 }
 
 fn hex(c: Color32) -> String {
-    format!("#{:02X}{:02X}{:02X}", c.r(), c.g(), c.b())
+    let [r, g, b, a] = c.to_srgba_unmultiplied();
+    if a == 255 { format!("#{r:02X}{g:02X}{b:02X}") } else { format!("#{r:02X}{g:02X}{b:02X}{a:02X}") }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -147,11 +149,25 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             }
         }
         Kind::Stroke => {
-            let mut points = String::new();
-            for p in &el.points {
-                let _ = write!(points, "{:.1},{:.1} ", el.x + p[0] * el.w, el.y + p[1] * el.h);
+            let points: Vec<egui::Pos2> =
+                el.points.iter().map(|p| egui::pos2(el.x + p[0] * el.w, el.y + p[1] * el.h)).collect();
+            let mut line = String::new();
+            for p in crate::canvas::smooth(&points) {
+                let _ = write!(line, "{:.1},{:.1} ", p.x, p.y);
             }
-            let _ = writeln!(out, r#"<polyline points="{points}" fill="none" stroke="{ink}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>"#);
+            if el.width == 0.0 {
+                line.clear();
+                for p in &points {
+                    let _ = write!(line, "{:.1},{:.1} ", p.x, p.y);
+                }
+            }
+            if let Some(fill) = crate::canvas::shown_fill(el).map(hex) {
+                let _ = writeln!(out, r#"<polygon points="{line}" fill="{fill}" fill-rule="nonzero" stroke="none"/>"#);
+            }
+            if el.width == 0.0 {
+                return;
+            }
+            let _ = writeln!(out, r#"<polyline points="{line}" fill="none" stroke="{ink}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>"#);
         }
         Kind::Text => {
             let area = Rect::from_min_size(r.min, vec2(w.max(60.0), h));
@@ -160,7 +176,8 @@ fn element(out: &mut String, book: &Book, el: &Element) {
         Kind::Note => {
             let paper = el.fill.map(hex).unwrap_or_else(|| "#FFF2A8".to_owned());
             let _ = writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{paper}" stroke="#D9C96A" stroke-width="1"/>"##);
-            text_block(out, r.shrink(8.0), text, el.font, "#2B2B2B", Across::Left, Down::Top);
+            let text_ink = hex(el.fill.map_or(Color32::from_rgb(0x2B, 0x2B, 0x2B), crate::canvas::note_ink));
+            text_block(out, r.shrink(8.0), text, el.font, &text_ink, Across::Left, Down::Top);
         }
         Kind::Image => {
             let data = book.blob(&el.blob).and_then(|bytes| mime(&bytes).map(|m| (m, bytes)));
@@ -330,7 +347,7 @@ pub fn png(book: &Book, page: &str) -> Result<Vec<u8>> {
     let resolver = usvg::FontdbResolver::new(move || db);
     let resolvers = usvg::Resolvers { font: &resolver, ..usvg::Resolvers::default() };
     let tree = usvg::Tree::from_str(&svg, &options, &resolvers).map_err(|e| anyhow!("{e}"))?;
-    let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(|| anyhow!("the page is too large to draw"))?;
+    let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(|| anyhow!(t("the page is too large to draw")))?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
     pixmap.encode_png().map_err(|e| anyhow!("{e}"))
 }

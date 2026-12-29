@@ -4,11 +4,13 @@
 //! - `book`     the CRDT document (chapters, pages, elements, versions) and storage
 //! - `canvas`   the page surface: painting, tools, selection, text editing
 //! - `editor`   the editor screen around the canvas (outline, tools, chat)
+//! - `flood`    the flood fill behind the paint bucket
 //! - `render`   pictures of pages, drawn without a window
 //! - `mcp`      `flyleaf mcp`: lets AI assistants read books
 //! - `assistants` one-click connection to assistant apps
 //! - `export`   Markdown export of pages, sections and books
 //! - `app`      screen routing (library / editor) and dialogs
+//! - `i18n`     the languages of the interface
 //! - `library`  folders for the books on this computer
 //! - `keys`     tool shortcuts and keyboard layouts
 //! - `net`      peer-to-peer sessions over iroh
@@ -25,6 +27,8 @@ mod book;
 mod canvas;
 mod editor;
 mod export;
+mod flood;
+mod i18n;
 mod keys;
 mod library;
 mod mcp;
@@ -34,6 +38,7 @@ mod settings;
 mod settings_dialog;
 mod sound;
 mod theme;
+mod welcome;
 
 fn main() -> eframe::Result {
     // Started by an AI assistant rather than by the user: serve it and exit,
@@ -51,7 +56,7 @@ fn main() -> eframe::Result {
             .with_title("Flyleaf")
             .with_app_id("flyleaf")
             .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([780.0, 480.0])
+            .with_min_inner_size([900.0, 480.0])
             .with_icon(icon),
         ..Default::default()
     };

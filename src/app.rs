@@ -9,14 +9,17 @@ use egui::{
 
 use egui_phosphor::regular as icons;
 
+use crate::assistants::{self, Status};
 use crate::book::{self, Book, BookInfo};
 use crate::editor::Editor;
 use crate::net::{ChatLine, Msg, NetEvent, Session};
+use crate::i18n::{t, tf};
 use crate::keys::LayoutWatcher;
 use crate::library::{Folder, Item, Library};
 use crate::settings::Settings;
 use crate::settings_dialog::{Outcome, SettingsDialog};
 use crate::theme::{self, Avatars, font, pal};
+use crate::welcome::Welcome;
 
 pub enum PromptAction {
     NewBook,
@@ -26,6 +29,10 @@ pub enum PromptAction {
     RenameOpenBook,
     RenameChapter(String),
     RenamePage(String),
+    /// Inside the given section, or at the top.
+    NewChapter(String),
+    /// In the given section.
+    NewPage(String),
 }
 
 pub enum ConfirmAction {
@@ -46,6 +53,8 @@ impl ConfirmAction {
 }
 
 pub enum Dialog {
+    /// The setup at the first start.
+    Welcome(Box<Welcome>),
     Settings(Box<SettingsDialog>),
     Prompt { title: String, label: String, text: String, action: PromptAction, focus: bool },
     Confirm { title: String, message: String, action: ConfirmAction },
@@ -54,6 +63,9 @@ pub enum Dialog {
     Versions { name: String },
     /// `scope`: 0 page, 1 section, 2 book. `built` is the scope `text` was
     /// made for.
+    /// Connect Claude, or a question to take to it.
+    Claude { status: Status, outcome: Option<String>, copied: bool },
+    /// Save as text or as a picture.
     Export { scope: usize, built: Option<usize>, text: String },
     Message { title: String, text: String },
 }
@@ -116,13 +128,14 @@ impl App {
         fonts.families.insert(egui::FontFamily::Name(theme::PAGE_FONT.into()), page);
         cc.egui_ctx.set_fonts(fonts);
         settings.apply(&cc.egui_ctx);
+        let dialog = (!settings.welcomed).then(|| Dialog::Welcome(Box::new(Welcome::new(&settings))));
         Self {
             settings,
             books: book::list_books(),
             library: Library::load(),
             folder: String::new(),
             editor: None,
-            dialog: None,
+            dialog,
             joining: None,
             early_updates: Vec::new(),
             avatars: Avatars::default(),
@@ -137,7 +150,7 @@ impl App {
     fn open_book(&mut self, id: &str) {
         match Book::load(id) {
             Ok(book) => self.editor = Some(Box::new(Editor::new(book, None, Vec::new()))),
-            Err(e) => self.message("Could not open the book", e.to_string()),
+            Err(e) => self.message(t("Could not open the book"), e.to_string()),
         }
     }
 
@@ -187,14 +200,14 @@ impl App {
             self.joining = None;
             self.early_updates.clear();
             match &mut self.dialog {
-                Some(Dialog::Join { error, .. }) => *error = Some(reason),
-                _ => self.message("Could not join", reason),
+                Some(Dialog::Join { error, .. }) => *error = Some(t(&reason).to_owned()),
+                _ => self.message(t("Could not join"), t(&reason).to_owned()),
             }
         } else if let Some((snapshot, chat)) = arrived {
             if let Some(session) = self.joining.take() {
                 match self.open_joined(session, &snapshot, chat) {
                     Ok(()) => self.dialog = None,
-                    Err(e) => self.message("Could not join", e.to_string()),
+                    Err(e) => self.message(t("Could not join"), e.to_string()),
                 }
             }
         }
@@ -243,13 +256,13 @@ impl App {
                     ui.label(RichText::new("Flyleaf").size(22.0).strong().color(p.title_text));
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("your books")
+                        RichText::new(t("your books"))
                             .size(13.0)
                             .color(p.title_text.gamma_multiply(0.7)),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
-                        if theme::bar_button(ui, &format!("{} Settings", icons::GEAR)).clicked() {
+                        if theme::bar_button(ui, &format!("{} {}", icons::GEAR, t("Settings"))).clicked() {
                             self.dialog = Some(Dialog::Settings(Box::new(SettingsDialog::new(&self.settings))));
                         }
                     });
@@ -262,26 +275,26 @@ impl App {
                 theme::command_band(ui);
                 ui.horizontal_centered(|ui| {
                     ui.add_space(12.0);
-                    if theme::button(ui, &format!("{} New book", icons::NOTEBOOK)).clicked() {
+                    if theme::button(ui, &format!("{} {}", icons::NOTEBOOK, t("New book"))).clicked() {
                         self.dialog = Some(Dialog::Prompt {
-                            title: "New book".to_owned(),
-                            label: "Title".to_owned(),
-                            text: "Untitled book".to_owned(),
+                            title: t("New book").to_owned(),
+                            label: t("Title").to_owned(),
+                            text: t("Untitled book").to_owned(),
                             action: PromptAction::NewBook,
                             focus: true,
                         });
                     }
-                    if theme::button(ui, &format!("{} New folder", icons::FOLDER_PLUS)).clicked() {
+                    if theme::button(ui, &format!("{} {}", icons::FOLDER_PLUS, t("New folder"))).clicked() {
                         self.dialog = Some(Dialog::Prompt {
-                            title: "New folder".to_owned(),
-                            label: "Name".to_owned(),
+                            title: t("New folder").to_owned(),
+                            label: t("Name").to_owned(),
                             text: String::new(),
                             action: PromptAction::NewFolder,
                             focus: true,
                         });
                     }
-                    if theme::button(ui, &format!("{} Join a shared book", icons::USERS))
-                        .on_hover_text("Enter an invite code somebody sent you")
+                    if theme::button(ui, &format!("{} {}", icons::USERS, t("Join a shared book")))
+                        .on_hover_text(t("Enter an invite code somebody sent you"))
                         .clicked()
                     {
                         self.dialog = Some(Dialog::Join {
@@ -307,7 +320,7 @@ impl App {
             // Where we are. Each step can be clicked, and dropped onto.
             if !self.folder.is_empty() {
                 ui.horizontal(|ui| {
-                    let mut steps = vec![(String::new(), "Your books".to_owned())];
+                    let mut steps = vec![(String::new(), t("Your books").to_owned())];
                     steps.extend(self.library.trail(&self.folder).into_iter().map(|f| (f.id, f.name)));
                     let last = steps.len() - 1;
                     for (i, (id, name)) in steps.into_iter().enumerate() {
@@ -325,13 +338,13 @@ impl App {
                 ui.add_space(10.0);
             }
             if !self.folder.is_empty() && folders.is_empty() && here.is_empty() {
-                ui.label(RichText::new("This folder is empty. Drag books onto it, or create one here.").color(p.text_weak));
+                ui.label(RichText::new(t("This folder is empty. Drag books onto it, or create one here.")).color(p.text_weak));
                 return;
             }
             if self.books.is_empty() && folders.is_empty() {
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new("No books yet. Create one with \"New book\".")
+                        RichText::new(t("No books yet. Create one with \"New book\"."))
                             .size(14.0)
                             .color(p.text_weak),
                     );
@@ -376,8 +389,8 @@ impl App {
             Some(CardAction::Open(id)) => self.open_book(&id),
             Some(CardAction::Rename(id, title)) => {
                 self.dialog = Some(Dialog::Prompt {
-                    title: "Rename book".to_owned(),
-                    label: "Title".to_owned(),
+                    title: t("Rename book").to_owned(),
+                    label: t("Title").to_owned(),
                     text: title,
                     action: PromptAction::RenameBook(id),
                     focus: true,
@@ -385,24 +398,22 @@ impl App {
             }
             Some(CardAction::Delete(id, title)) => {
                 self.dialog = Some(Dialog::Confirm {
-                    title: "Delete book".to_owned(),
-                    message: format!(
-                        "Delete \"{title}\" from this computer? This cannot be undone."
-                    ),
+                    title: t("Delete book").to_owned(),
+                    message: tf("Delete \"{title}\" from this computer? This cannot be undone.", &[("title", &title)]),
                     action: ConfirmAction::DeleteBook(id),
                 });
             }
             Some(CardAction::ChooseIcon(id)) => match theme::pick_square_picture() {
                 Some(Ok(png)) => self.set_book_icon(&id, png),
-                Some(Err(e)) => self.message("That picture could not be used", e.to_string()),
+                Some(Err(e)) => self.message(t("That picture could not be used"), e.to_string()),
                 None => {}
             },
             Some(CardAction::RemoveIcon(id)) => self.set_book_icon(&id, Vec::new()),
             Some(CardAction::OpenFolder(id)) => self.folder = id,
             Some(CardAction::RenameFolder(id, name)) => {
                 self.dialog = Some(Dialog::Prompt {
-                    title: "Rename folder".to_owned(),
-                    label: "Name".to_owned(),
+                    title: t("Rename folder").to_owned(),
+                    label: t("Name").to_owned(),
                     text: name,
                     action: PromptAction::RenameFolder(id),
                     focus: true,
@@ -410,10 +421,8 @@ impl App {
             }
             Some(CardAction::DeleteFolder(id, name)) => {
                 self.dialog = Some(Dialog::Confirm {
-                    title: "Delete folder".to_owned(),
-                    message: format!(
-                        "Delete the folder \"{name}\"? The books and folders in it are kept and move out of it."
-                    ),
+                    title: t("Delete folder").to_owned(),
+                    message: tf("Delete the folder \"{name}\"? The books and folders in it are kept and move out of it.", &[("name", &name)]),
                     action: ConfirmAction::DeleteFolder(id),
                 });
             }
@@ -428,7 +437,7 @@ impl App {
             book.save()
         });
         if let Err(e) = done {
-            self.message("Could not change the icon", e.to_string());
+            self.message(t("Could not change the icon"), e.to_string());
         }
         self.books = book::list_books();
     }
@@ -447,7 +456,7 @@ impl App {
                         self.library.put(&Item::Book(book.id.clone()), &self.folder);
                         self.editor = Some(Box::new(Editor::new(book, None, Vec::new())));
                     }
-                    Err(e) => self.message("Could not create the book", e.to_string()),
+                    Err(e) => self.message(t("Could not create the book"), e.to_string()),
                 }
             }
             PromptAction::NewFolder => self.library.add(text, &self.folder),
@@ -458,7 +467,7 @@ impl App {
                     book.save()
                 });
                 if let Err(e) = renamed {
-                    self.message("Could not rename the book", e.to_string());
+                    self.message(t("Could not rename the book"), e.to_string());
                 }
                 self.books = book::list_books();
             }
@@ -475,6 +484,16 @@ impl App {
             PromptAction::RenamePage(id) => {
                 if let Some(editor) = &mut self.editor {
                     editor.book.rename_page(id, text);
+                }
+            }
+            PromptAction::NewChapter(parent) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.new_chapter(parent, text);
+                }
+            }
+            PromptAction::NewPage(chapter) => {
+                if let Some(editor) = &mut self.editor {
+                    editor.new_page(chapter, text);
                 }
             }
         }
@@ -499,10 +518,9 @@ impl App {
                 }
             }
             ConfirmAction::RestoreVersion(id) => {
-                let name = self.settings.name.clone();
                 if let Some(editor) = &mut self.editor {
-                    if let Err(e) = editor.book.restore_version(id, &name) {
-                        self.message("Could not restore that version", e.to_string());
+                    if let Err(e) = editor.book.restore_version(id) {
+                        self.message(t("Could not restore that version"), e.to_string());
                     }
                 }
             }
@@ -517,11 +535,20 @@ impl App {
         let mut next = None;
 
         match &mut dialog {
+            Dialog::Welcome(window) => {
+                if let Some(settings) = window.show(ctx, &self.settings, &mut self.avatars) {
+                    self.settings = settings;
+                    self.settings.save();
+                    self.settings.apply(ctx);
+                    close = true;
+                }
+            }
+
             Dialog::Settings(window) => {
                 let outcome = window.show(ctx, &self.settings, &mut self.avatars);
                 if matches!(outcome, Outcome::Apply | Outcome::Save) {
                     if window.draft.name.trim().is_empty() {
-                        window.draft.name = "Guest".to_owned();
+                        window.draft.name = t("Guest").to_owned();
                     }
                     self.settings = window.draft.clone();
                     self.settings.save();
@@ -543,6 +570,12 @@ impl App {
                     if *focus {
                         field.request_focus();
                         *focus = false;
+                        // Select what is there, so typing replaces it.
+                        use egui::text::{CCursor, CCursorRange};
+                        let mut state = TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+                        let all = CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count()));
+                        state.cursor.set_char_range(Some(all));
+                        state.store(ui.ctx(), field.id);
                     }
                     let enter = field.lost_focus() && ui.ctx().input(|i| i.key_pressed(Key::Enter));
                     let clicked = theme::dialog_buttons(ui, &["OK", "Cancel"]);
@@ -584,7 +617,7 @@ impl App {
             Dialog::Share { password } => match &mut self.editor {
                 None => close = true,
                 Some(editor) => {
-                    let (cmd, x) = theme::dialog(ctx, "dlg-share", "Share this book", 460.0, |ui| {
+                    let (cmd, x) = theme::dialog(ctx, "dlg-share", t("Share this book"), 460.0, |ui| {
                         share_contents(ui, editor, password)
                     });
                     match cmd {
@@ -602,8 +635,8 @@ impl App {
                 let busy = self.joining.is_some();
                 let status = self.joining.as_ref().map(|s| s.status.clone());
                 let (clicked, x) =
-                    theme::dialog(ctx, "dlg-join", "Join a shared book", 460.0, |ui| {
-                        ui.label("Paste the invite code you were sent:");
+                    theme::dialog(ctx, "dlg-join", t("Join a shared book"), 460.0, |ui| {
+                        ui.label(t("Paste the invite code you were sent:"));
                         let enter = ui.ctx().input(|i| i.key_pressed(Key::Enter));
                         let code_field = ui.add_enabled(
                             !busy,
@@ -618,7 +651,7 @@ impl App {
                         if code.contains(['\n', '\r']) {
                             code.retain(|c| c != '\n' && c != '\r');
                         }
-                        ui.label("Password (leave empty if there is none)");
+                        ui.label(t("Password (leave empty if there is none)"));
                         let password_field = ui.add_enabled(
                             !busy,
                             TextEdit::singleline(password)
@@ -658,6 +691,95 @@ impl App {
                 }
             }
 
+            Dialog::Claude { status, outcome, copied } => match &self.editor {
+                None => close = true,
+                Some(editor) => {
+                    let book = editor.book.title();
+                    let outline = editor.book.outline();
+                    let page = editor.page.as_ref().and_then(|id| {
+                        outline.iter().flat_map(|c| &c.pages).find(|page| &page.id == id)
+                    });
+                    let question = match page {
+                        Some(page) => tf(
+                            "Look at the page \"{page}\" in my Flyleaf book \"{book}\".",
+                            &[("page", &page.title), ("book", &book)],
+                        ),
+                        None => tf("Look at my Flyleaf book \"{book}\".", &[("book", &book)]),
+                    };
+                    let connect = matches!(status, Status::Disconnected | Status::Stale);
+                    let (clicked, x) = theme::dialog(ctx, "dlg-claude", t("Ask Claude"), 480.0, |ui| {
+                        let weak = pal(ui).text_weak;
+                        let hint = |ui: &mut egui::Ui, text: &str| {
+                            ui.label(RichText::new(text).size(12.0).color(weak));
+                        };
+                        match status {
+                            Status::Disconnected => {
+                                ui.label(t("Connect Claude once and it can look at your books by itself. There is nothing to export."));
+                                hint(ui, t("Claude will be able to look at the pages of all your books and leave comments. It cannot change your pages. Pages it looks at are sent to Claude."));
+                            }
+                            Status::Stale => {
+                                ui.label(t("Flyleaf has moved since you connected Claude, so it needs connecting again."));
+                            }
+                            Status::NotInstalled => {
+                                ui.label(t("Claude Desktop was not found on this computer."));
+                            }
+                            Status::Connected => {
+                                if outcome.is_none() {
+                                    ui.label(t("Claude is connected and can look at your books."));
+                                }
+                            }
+                        }
+                        if let Some(outcome) = outcome {
+                            ui.label(outcome.as_str());
+                        }
+                        if *status != Status::Connected {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new("Claude Code").strong());
+                            if theme::button(ui, t("Copy setup command")).clicked() {
+                                ui.ctx().copy_text(assistants::claude_code_command());
+                                *copied = true;
+                            }
+                            hint(ui, if *copied {
+                                t("Copied. Paste it into a terminal and press Enter.")
+                            } else {
+                                t("For people who use Claude in a terminal.")
+                            });
+                        }
+                        if !connect {
+                            ui.add_space(6.0);
+                            ui.label(RichText::new(t("Your question")).strong());
+                            let mut shown = question.as_str();
+                            ui.add(TextEdit::multiline(&mut shown).desired_rows(2).desired_width(f32::INFINITY));
+                            hint(ui, t("Paste this into Claude and add what you want to know. You can also ask it to leave comments on the page."));
+                        }
+                        if *status == Status::Connected {
+                            hint(ui, t("To disconnect Claude, go to Settings, AI assistant."));
+                        }
+                        let main = if connect { "Connect Claude" } else { "Copy question" };
+                        theme::dialog_buttons(ui, &[main, "Close"])
+                    });
+                    match clicked {
+                        Some(0) if connect => {
+                            *outcome = Some(match assistants::connect() {
+                                Ok(()) => t("Claude is connected. Restart Claude, then ask it about your Flyleaf books.").to_owned(),
+                                Err(e) => tf("Claude could not be connected: {e}", &[("e", &e)]),
+                            });
+                            *status = assistants::status();
+                        }
+                        Some(0) => {
+                            ctx.copy_text(question);
+                            if let Some(editor) = &mut self.editor {
+                                editor.notice = Some(t("The question was copied. Paste it into Claude.").to_owned());
+                            }
+                            close = true;
+                        }
+                        Some(_) => close = true,
+                        None => {}
+                    }
+                    close |= x;
+                }
+            },
+
             Dialog::Export { scope, built, text } => match &mut self.editor {
                 None => close = true,
                 Some(editor) => {
@@ -678,18 +800,18 @@ impl App {
                         *built = Some(*scope);
                     }
                     let has_page = section.is_some();
-                    let (clicked, x) = theme::dialog(ctx, "dlg-export", "Export as text", 560.0, |ui| {
+                    let (clicked, x) = theme::dialog(ctx, "dlg-export", t("Save as text or picture"), 560.0, |ui| {
                         ui.label(
-                            "A Markdown description of the content, with its comments, that you \
-                             can paste into an AI assistant or keep as notes.",
+                            t("A Markdown description of the content, with its comments, that you \
+                             can paste into an AI assistant or keep as notes."),
                         );
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add_enabled_ui(has_page, |ui| {
-                                theme::radio(ui, scope, 0, "This page");
-                                theme::radio(ui, scope, 1, "This section");
+                                theme::radio(ui, scope, 0, t("This page"));
+                                theme::radio(ui, scope, 1, t("This section"));
                             });
-                            theme::radio(ui, scope, 2, "Whole book");
+                            theme::radio(ui, scope, 2, t("Whole book"));
                         });
                         ui.add_space(4.0);
                         egui::ScrollArea::vertical().max_height(300.0).auto_shrink([false, false]).show(ui, |ui| {
@@ -701,10 +823,7 @@ impl App {
                             );
                         });
                         ui.label(
-                            RichText::new(format!(
-                                "{} characters. Freehand drawing and pictures are only summarized.",
-                                text.chars().count()
-                            ))
+                            RichText::new(tf("{n} characters. Freehand drawing and pictures are only summarized.", &[("n", &text.chars().count())]))
                             .small(),
                         );
                         theme::dialog_buttons(ui, &["Copy to clipboard", "Save to file…", "Save picture…", "Close"])
@@ -712,7 +831,7 @@ impl App {
                     match clicked {
                         Some(0) => {
                             ctx.copy_text(text.clone());
-                            editor.notice = Some("The export was copied to the clipboard.".to_owned());
+                            editor.notice = Some(t("The text was copied to the clipboard.").to_owned());
                             close = true;
                         }
                         Some(1) => {
@@ -728,25 +847,25 @@ impl App {
                                 .save_file();
                             if let Some(path) = picked {
                                 editor.notice = Some(match std::fs::write(&path, text.as_bytes()) {
-                                    Ok(()) => format!("Exported to {}", path.display()),
-                                    Err(e) => format!("Could not write the export: {e}"),
+                                    Ok(()) => tf("Saved to {path}", &[("path", &path.display())]),
+                                    Err(e) => tf("Could not save the file: {e}", &[("e", &e)]),
                                 });
                                 close = true;
                             }
                         }
                         Some(2) => match editor.page.clone() {
-                            None => editor.notice = Some("Open a page to save its picture.".to_owned()),
+                            None => editor.notice = Some(t("Open a page to save its picture.").to_owned()),
                             Some(page) => {
                                 let picked = rfd::FileDialog::new()
                                     .set_file_name("page.png")
-                                    .add_filter("Picture", &["png"])
+                                    .add_filter(t("Picture"), &["png"])
                                     .save_file();
                                 if let Some(path) = picked {
                                     let result = crate::render::png(&editor.book, &page)
                                         .and_then(|png| Ok(std::fs::write(&path, png)?));
                                     editor.notice = Some(match result {
-                                        Ok(()) => format!("Picture saved to {}", path.display()),
-                                        Err(e) => format!("Could not save the picture: {e}"),
+                                        Ok(()) => tf("Picture saved to {path}", &[("path", &path.display())]),
+                                        Err(e) => tf("Could not save the picture: {e}", &[("e", &e)]),
                                     });
                                     close = true;
                                 }
@@ -762,26 +881,28 @@ impl App {
                 None => close = true,
                 Some(editor) => {
                     let versions = editor.book.versions();
-                    let (cmd, x) = theme::dialog(ctx, "dlg-versions", "Versions", 500.0, |ui| {
+                    let (cmd, x) = theme::dialog(ctx, "dlg-versions", t("Versions"), 600.0, |ui| {
                         let p = pal(ui);
                         let mut cmd = None;
                         ui.label(
                             RichText::new(
-                                "A version remembers the whole book as it is now, so you can \
-                                 come back to it later.",
+                                t("A version remembers the whole book as it is now, so you can \
+                                 come back to it later."),
                             )
                             .size(12.0)
                             .color(p.text_weak),
                         );
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                TextEdit::singleline(name)
-                                    .hint_text("Name for the current state")
-                                    .desired_width(330.0),
-                            );
-                            if theme::button(ui, "Save version").clicked() {
+                        let row = vec2(ui.available_width(), 26.0);
+                        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                            let save = format!("{} {}", icons::FLOPPY_DISK, t("Save version"));
+                            if theme::button(ui, &save).clicked() {
                                 cmd = Some(VersionCmd::Save);
                             }
+                            ui.add(
+                                TextEdit::singleline(name)
+                                    .hint_text(t("Name for the current state"))
+                                    .desired_width(f32::INFINITY),
+                            );
                         });
                         ui.separator();
                         ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(
@@ -789,33 +910,39 @@ impl App {
                             |ui| {
                                 if versions.is_empty() {
                                     ui.label(
-                                        RichText::new("No versions saved yet.").color(p.text_weak),
+                                        RichText::new(t("No versions saved yet.")).color(p.text_weak),
                                     );
                                 }
                                 for v in &versions {
-                                    ui.horizontal(|ui| {
+                                    // The buttons first, so that a long name is cut
+                                    // short instead of running into them.
+                                    let row = vec2(ui.available_width(), 40.0);
+                                    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                                        let delete = format!("{} {}", icons::TRASH, t("Delete"));
+                                        if theme::bar_button(ui, &delete).clicked() {
+                                            cmd = Some(VersionCmd::Delete(v.id.clone()));
+                                        }
+                                        let copy = format!("{} {}", icons::COPY, t("Open as copy"));
+                                        if theme::bar_button(ui, &copy)
+                                            .on_hover_text(t("Save this version as a separate book"))
+                                            .clicked()
+                                        {
+                                            cmd = Some(VersionCmd::Fork(v.id.clone()));
+                                        }
+                                        let restore =
+                                            format!("{} {}", icons::CLOCK_COUNTER_CLOCKWISE, t("Restore"));
+                                        if theme::bar_button(ui, &restore).clicked() {
+                                            cmd = Some(VersionCmd::Restore(v.id.clone(), v.name.clone()));
+                                        }
+                                        ui.add_space(6.0);
                                         ui.vertical(|ui| {
-                                            ui.label(RichText::new(v.name.as_str()).strong());
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.add_space(2.0);
+                                            let title = RichText::new(v.name.as_str()).strong();
+                                            ui.add(egui::Label::new(title).truncate());
                                             let who = format!("{} - {}", v.author, book::ago(v.ts));
-                                            ui.label(RichText::new(who).size(11.5).color(p.text_weak));
-                                        });
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            if ui.small_button("Delete").clicked() {
-                                                cmd = Some(VersionCmd::Delete(v.id.clone()));
-                                            }
-                                            if ui
-                                                .small_button("Open as copy")
-                                                .on_hover_text("Save this version as a separate book")
-                                                .clicked()
-                                            {
-                                                cmd = Some(VersionCmd::Fork(v.id.clone()));
-                                            }
-                                            if ui.small_button("Restore").clicked() {
-                                                cmd = Some(VersionCmd::Restore(
-                                                    v.id.clone(),
-                                                    v.name.clone(),
-                                                ));
-                                            }
+                                            let who = RichText::new(who).size(11.5).color(p.text_weak);
+                                            ui.add(egui::Label::new(who).truncate());
                                         });
                                     });
                                     ui.separator();
@@ -830,7 +957,7 @@ impl App {
                     match cmd {
                         Some(VersionCmd::Save) => {
                             let label = if name.trim().is_empty() {
-                                format!("Version {}", versions.len() + 1)
+                                tf("Version {n}", &[("n", &(versions.len() + 1))])
                             } else {
                                 name.trim().to_owned()
                             };
@@ -839,12 +966,10 @@ impl App {
                         }
                         Some(VersionCmd::Restore(id, label)) => {
                             next = Some(Dialog::Confirm {
-                                title: "Restore version".to_owned(),
-                                message: format!(
-                                    "Bring the whole book back to \"{label}\"? The current \
-                                     state is saved as its own version first, and everyone in \
-                                     the session gets the restored book."
-                                ),
+                                title: t("Restore version").to_owned(),
+                                message: tf("Bring the whole book back to \"{label}\"? Changes made \
+                                     since then are lost unless you saved them as a version. \
+                                     Everyone in the session gets the restored book.", &[("label", &label)]),
                                 action: ConfirmAction::RestoreVersion(id),
                             });
                         }
@@ -857,12 +982,12 @@ impl App {
                             }
                             next = Some(match copied {
                                 Ok(_) => Dialog::Message {
-                                    title: "Copy saved".to_owned(),
-                                    text: "That version is now a separate book in your library."
+                                    title: t("Copy saved").to_owned(),
+                                    text: t("That version is now a separate book in your library.")
                                         .to_owned(),
                                 },
                                 Err(e) => Dialog::Message {
-                                    title: "Could not copy that version".to_owned(),
+                                    title: t("Could not copy that version").to_owned(),
                                     text: e.to_string(),
                                 },
                             });
@@ -889,12 +1014,12 @@ fn share_contents(ui: &mut Ui, editor: &Editor, password: &mut String) -> Option
     match &editor.session {
         None => {
             ui.label(
-                "Sharing lets other people open and edit this book with you, live. Your \
+                t("Sharing lets other people open and edit this book with you, live. Your \
                  computer hosts the session and the others connect straight to it, so the \
-                 book is only reachable while you keep it open.",
+                 book is only reachable while you keep it open."),
             );
             ui.add_space(4.0);
-            ui.label("Password (optional)");
+            ui.label(t("Password (optional)"));
             ui.add(TextEdit::singleline(password).password(true).desired_width(f32::INFINITY));
             match theme::dialog_buttons(ui, &["Start sharing", "Cancel"]) {
                 Some(0) => Some(ShareCmd::Start),
@@ -912,7 +1037,7 @@ fn share_contents(ui: &mut Ui, editor: &Editor, password: &mut String) -> Option
                     });
                 }
                 Some(code) => {
-                    ui.label("Send this invite code to the people you want to work with:");
+                    ui.label(t("Send this invite code to the people you want to work with:"));
                     let mut shown = code.as_str();
                     ui.add(
                         TextEdit::multiline(&mut shown)
@@ -922,12 +1047,12 @@ fn share_contents(ui: &mut Ui, editor: &Editor, password: &mut String) -> Option
                     );
                     let n = session.peers.len();
                     let who = match n {
-                        0 => "Nobody has joined yet.".to_owned(),
-                        1 => "1 person has joined.".to_owned(),
-                        n => format!("{n} people have joined."),
+                        0 => t("Nobody has joined yet.").to_owned(),
+                        1 => t("1 person has joined.").to_owned(),
+                        n => tf("{n} people have joined.", &[("n", &n)]),
                     };
                     ui.label(RichText::new(who).size(12.0).color(p.text_weak));
-                    if theme::button(ui, "Copy invite code").clicked() {
+                    if theme::button(ui, t("Copy invite code")).clicked() {
                         cmd = Some(ShareCmd::Copy(code.clone()));
                     }
                 }
@@ -940,8 +1065,8 @@ fn share_contents(ui: &mut Ui, editor: &Editor, password: &mut String) -> Option
         }
         Some(_) => {
             ui.label(
-                "You are connected to a book somebody else is sharing. Your copy stays on \
-                 this computer after you leave.",
+                t("You are connected to a book somebody else is sharing. Your copy stays on \
+                 this computer after you leave."),
             );
             match theme::dialog_buttons(ui, &["Leave session", "Close"]) {
                 Some(0) => Some(ShareCmd::Stop),
@@ -959,8 +1084,8 @@ fn move_menu(ui: &mut Ui, item: &Item, now: &str, library: &Library) -> Option<C
     if folders.is_empty() {
         return None;
     }
-    ui.menu_button("Move to", |ui| {
-        let top = (String::new(), "Your books".to_owned());
+    ui.menu_button(t("Move to"), |ui| {
+        let top = (String::new(), t("Your books").to_owned());
         for (id, name) in std::iter::once(top).chain(folders) {
             if id != now && library.accepts(item, &id) && ui.button(name).clicked() {
                 action = Some(CardAction::Move(item.clone(), id));
@@ -999,9 +1124,9 @@ fn folder_card(ui: &mut Ui, folder: &Folder, library: &Library, books: &[BookInf
         clip.galley(area.min, galley, p.text);
         let count = books.iter().filter(|b| library.place(&b.id) == folder.id).count();
         let inner = library.folders_in(&folder.id).len();
-        let mut footer = if count == 1 { "1 book".to_owned() } else { format!("{count} books") };
+        let mut footer = if count == 1 { t("1 book").to_owned() } else { tf("{count} books", &[("count", &count)]) };
         if inner > 0 {
-            footer += &if inner == 1 { ", 1 folder".to_owned() } else { format!(", {inner} folders") };
+            footer += &if inner == 1 { t(", 1 folder").to_owned() } else { tf(", {inner} folders", &[("inner", &inner)]) };
         }
         ui.painter().text(
             egui::pos2(rect.left() + 16.0, rect.bottom() - 16.0),
@@ -1018,11 +1143,11 @@ fn folder_card(ui: &mut Ui, folder: &Folder, library: &Library, books: &[BookInf
         action = Some(CardAction::OpenFolder(folder.id.clone()));
     }
     response.context_menu(|ui| {
-        if ui.button("Open").clicked() {
+        if ui.button(t("Open")).clicked() {
             action = Some(CardAction::OpenFolder(folder.id.clone()));
             ui.close();
         }
-        if ui.button("Rename…").clicked() {
+        if ui.button(t("Rename…")).clicked() {
             action = Some(CardAction::RenameFolder(folder.id.clone(), folder.name.clone()));
             ui.close();
         }
@@ -1030,7 +1155,7 @@ fn folder_card(ui: &mut Ui, folder: &Folder, library: &Library, books: &[BookInf
             action = Some(a);
         }
         ui.separator();
-        if ui.button("Delete…").clicked() {
+        if ui.button(t("Delete…")).clicked() {
             action = Some(CardAction::DeleteFolder(folder.id.clone(), folder.name.clone()));
             ui.close();
         }
@@ -1072,7 +1197,7 @@ fn book_card(
         let galley = clip.layout(info.title.clone(), font(15.0), p.text, text_area.width());
         clip.galley(text_area.min, galley, p.text);
 
-        let pages = if info.pages == 1 { "1 page".to_owned() } else { format!("{} pages", info.pages) };
+        let pages = if info.pages == 1 { t("1 page").to_owned() } else { tf("{n} pages", &[("n", &info.pages)]) };
         let footer = format!("{pages} - {}", book::ago(info.modified));
         ui.painter().text(
             egui::pos2(rect.left() + 22.0, rect.bottom() - 16.0),
@@ -1088,19 +1213,19 @@ fn book_card(
         action = Some(CardAction::Open(info.id.clone()));
     }
     response.context_menu(|ui| {
-        if ui.button("Open").clicked() {
+        if ui.button(t("Open")).clicked() {
             action = Some(CardAction::Open(info.id.clone()));
             ui.close();
         }
-        if ui.button("Rename…").clicked() {
+        if ui.button(t("Rename…")).clicked() {
             action = Some(CardAction::Rename(info.id.clone(), info.title.clone()));
             ui.close();
         }
-        if ui.button("Choose icon…").clicked() {
+        if ui.button(t("Choose icon…")).clicked() {
             action = Some(CardAction::ChooseIcon(info.id.clone()));
             ui.close();
         }
-        if !info.icon.is_empty() && ui.button("Remove icon").clicked() {
+        if !info.icon.is_empty() && ui.button(t("Remove icon")).clicked() {
             action = Some(CardAction::RemoveIcon(info.id.clone()));
             ui.close();
         }
@@ -1108,7 +1233,7 @@ fn book_card(
             action = Some(a);
         }
         ui.separator();
-        if ui.button("Delete…").clicked() {
+        if ui.button(t("Delete…")).clicked() {
             action = Some(CardAction::Delete(info.id.clone(), info.title.clone()));
             ui.close();
         }
@@ -1137,8 +1262,8 @@ impl eframe::App for App {
         if let Some(reason) = over {
             self.close_editor();
             self.message(
-                "Session ended",
-                format!("{reason}\n\nYour copy of the book is saved in your books."),
+                t("Session ended"),
+                format!("{}\n\n{}", t(&reason), t("Your copy of the book is saved in your books.")),
             );
         }
     }

@@ -1,6 +1,6 @@
 [package]
 name = "flyleaf"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Collaborative, serverless whiteboard books"
 license-file = "LICENSE"
@@ -26,6 +26,7 @@ rfd = "0.18"
 egui-phosphor = "0.15"
 rodio = { version = "0.20", default-features = false }
 rand = "0.10"
+sys-locale = "0.3"
 anyhow = "1"
 
 [profile.dev.package."*"]
