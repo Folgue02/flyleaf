@@ -180,20 +180,26 @@ impl SettingsDialog {
         let screen = ctx.content_rect();
         let width = (screen.width() - 60.0).clamp(300.0, 720.0);
         let height = (screen.height() - 150.0).clamp(120.0, 380.0);
+        // The list of sections shows only icons.
+        let small = width < 520.0;
 
         let (clicked, x) = theme::dialog(ctx, "dlg-settings", t("Settings"), width, |ui| {
             // The body is a fixed block with its columns placed inside it, so
             // nothing in them can change the size of the window.
             let (body, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), egui::Sense::hover());
-            let list = egui::Rect::from_min_size(body.min, vec2(150.0, height));
+            let list = egui::Rect::from_min_size(body.min, vec2(if small { 34.0 } else { 150.0 }, height));
             let line = theme::pal(ui).border_soft;
             ui.painter().vline(list.right() + 7.0, body.y_range(), egui::Stroke::new(1.0, line));
 
             let mut left = ui.new_child(egui::UiBuilder::new().id_salt("settings-list").max_rect(list));
             left.spacing_mut().item_spacing.y = 2.0;
             for (section, icon, name) in Section::ALL {
-                let label = format!("{icon}  {}", t(name));
-                if theme::list_row(&mut left, &label, self.section == section, 0.0, false).clicked() {
+                let label = if small { icon.to_owned() } else { format!("{icon}  {}", t(name)) };
+                let mut row = theme::list_row(&mut left, &label, self.section == section, 0.0, false);
+                if small {
+                    row = row.on_hover_text(t(name));
+                }
+                if row.clicked() {
                     self.section = section;
                     self.capturing = None;
                 }

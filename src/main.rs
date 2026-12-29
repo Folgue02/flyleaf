@@ -10,6 +10,7 @@
 //! - `assistants` connecting Claude's apps, and disconnecting them
 //! - `connections` the buttons for that
 //! - `export`   pages, sections and books described in Markdown, for `mcp`
+//! - `fit`      what bars leave out when the window is small
 //! - `finder`   the box that finds pages and actions as you type
 //! - `fuzzy`    the matching behind it
 //! - `commands` the actions it offers
@@ -35,6 +36,7 @@ mod connections;
 mod editor;
 mod export;
 mod finder;
+mod fit;
 mod flood;
 mod fuzzy;
 mod i18n;
@@ -66,7 +68,7 @@ fn main() -> eframe::Result {
             .with_title("Flyleaf")
             .with_app_id("flyleaf")
             .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([900.0, 480.0])
+            .with_min_inner_size([420.0, 360.0])
             .with_icon(icon),
         ..Default::default()
     };

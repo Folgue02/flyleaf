@@ -14,6 +14,7 @@ use crate::commands::{self, Command};
 use crate::connections::Connections;
 use crate::editor::{Editor, EditorOut};
 use crate::finder::{self, Entry, Finder};
+use crate::fit::{Part, Show, fit};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
 use crate::picker::Picker;
 use crate::i18n::{t, tf};
@@ -404,27 +405,44 @@ impl App {
                 });
             },
         );
+        let mut command = None;
         Panel::top("lib-cmd").exact_size(40.0).frame(Frame::NONE).show_separator_line(false).show(
             ui,
             |ui| {
                 theme::command_band(ui);
                 ui.horizontal_centered(|ui| {
                     ui.add_space(12.0);
-                    if theme::button(ui, &format!("{} {}", icons::NOTEBOOK, t("New book"))).clicked() {
-                        self.dialog = Some(new_book_dialog());
-                    }
-                    if theme::button(ui, &format!("{} {}", icons::FOLDER_PLUS, t("New folder"))).clicked() {
-                        self.dialog = Some(new_folder_dialog());
-                    }
-                    if theme::button(ui, &format!("{} {}", icons::USERS, t("Join a shared book")))
-                        .on_hover_text(t("Enter an invite code somebody sent you"))
-                        .clicked()
-                    {
-                        self.dialog = Some(join_dialog());
+                    let buttons = [
+                        (Command::NewBook, icons::NOTEBOOK, t("New book"), t("New book")),
+                        (Command::NewFolder, icons::FOLDER_PLUS, t("New folder"), t("New folder")),
+                        (
+                            Command::JoinBook,
+                            icons::USERS,
+                            t("Join a shared book"),
+                            t("Enter an invite code somebody sent you"),
+                        ),
+                    ];
+                    let label = |(_, icon, name, _): &(Command, &str, &str, &str)| format!("{icon} {name}");
+                    let width = |ui: &Ui, text: &str| theme::bar_button_width(ui, text).max(76.0);
+                    let parts = buttons.each_ref().map(|button| Part {
+                        full: width(ui, &label(button)),
+                        small: width(ui, button.1),
+                        menu: false,
+                    });
+                    let gap = ui.spacing().item_spacing.x;
+                    let show = fit(&parts, &[2, 1, 0], gap, 0.0, ui.available_width() - 12.0);
+                    for (button, show) in buttons.iter().zip(show) {
+                        let text = if show == Show::Full { label(button) } else { button.1.to_owned() };
+                        if theme::button(ui, &text).on_hover_text(button.3).clicked() {
+                            command = Some(button.0);
+                        }
                     }
                 });
             },
         );
+        if let Some(command) = command {
+            self.run_command(&ui.ctx().clone(), command);
+        }
 
         let mut action = None;
         let frame = Frame::new().fill(p.panel).inner_margin(Margin::same(16));
@@ -438,7 +456,7 @@ impl App {
 
             // Where we are. Each step can be clicked, and dropped onto.
             if !self.folder.is_empty() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut steps = vec![(String::new(), t("Your books").to_owned())];
                     steps.extend(self.library.trail(&self.folder).into_iter().map(|f| (f.id, f.name)));
                     let last = steps.len() - 1;
@@ -917,7 +935,8 @@ impl App {
                             );
                         });
                         ui.separator();
-                        ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(
+                        let height = (ctx.content_rect().height() - 220.0).clamp(80.0, 300.0);
+                        ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(
                             ui,
                             |ui| {
                                 if versions.is_empty() {
@@ -930,20 +949,21 @@ impl App {
                                     // short instead of running into them.
                                     let row = vec2(ui.available_width(), 40.0);
                                     ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                                        let delete = format!("{} {}", icons::TRASH, t("Delete"));
-                                        if theme::bar_button(ui, &delete).clicked() {
+                                        // Only icons when there is little room.
+                                        let small = ui.available_width() < 460.0;
+                                        let button = |ui: &mut Ui, icon: &str, name: &str, tip: &str| {
+                                            let label = if small { icon.to_owned() } else { format!("{icon} {name}") };
+                                            theme::bar_button(ui, &label).on_hover_text(tip).clicked()
+                                        };
+                                        if button(ui, icons::TRASH, t("Delete"), t("Delete")) {
                                             cmd = Some(VersionCmd::Delete(v.id.clone()));
                                         }
-                                        let copy = format!("{} {}", icons::COPY, t("Open as copy"));
-                                        if theme::bar_button(ui, &copy)
-                                            .on_hover_text(t("Save this version as a separate book"))
-                                            .clicked()
-                                        {
+                                        let tip = t("Save this version as a separate book");
+                                        if button(ui, icons::COPY, t("Open as copy"), tip) {
                                             cmd = Some(VersionCmd::Fork(v.id.clone()));
                                         }
-                                        let restore =
-                                            format!("{} {}", icons::CLOCK_COUNTER_CLOCKWISE, t("Restore"));
-                                        if theme::bar_button(ui, &restore).clicked() {
+                                        let icon = icons::CLOCK_COUNTER_CLOCKWISE;
+                                        if button(ui, icon, t("Restore"), t("Restore")) {
                                             cmd = Some(VersionCmd::Restore(v.id.clone(), v.name.clone()));
                                         }
                                         ui.add_space(6.0);

@@ -241,6 +241,8 @@ static TEXTS: &[[&str; 4]] = &[
     ["This book has no pages yet. Add one from the outline.", "Dieses Buch hat noch keine Seiten. Füge links im Inhalt eine hinzu.", "Este libro aún no tiene páginas. Añade una desde el índice.", "Questo libro non ha ancora pagine. Aggiungine una dall'indice."],
     ["Choose an icon for this book", "Symbol für dieses Buch auswählen", "Elegir un icono para este libro", "Scegli un'icona per questo libro"],
     ["Click to rename this book", "Klicken, um dieses Buch umzubenennen", "Haz clic para cambiar el nombre de este libro", "Fai clic per rinominare questo libro"],
+    ["Show or hide the contents", "Inhalt ein- oder ausblenden", "Mostrar u ocultar el índice", "Mostra o nascondi l'indice"],
+    ["More", "Mehr", "Más", "Altro"],
     ["Contents", "Inhalt", "Índice", "Indice"],
     ["+ Section", "+ Abschnitt", "+ Sección", "+ Sezione"],
     ["+ Add page", "+ Seite hinzufügen", "+ Añadir página", "+ Aggiungi pagina"],
