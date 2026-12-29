@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Language, t};
 use crate::keys::{Action, Keymap, Layout};
+use crate::canvas::Tool;
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ThemeChoice {
@@ -82,6 +83,8 @@ pub struct Settings {
     /// Colours mixed by the user, newest first.
     pub recent_colors: Vec<[u8; 3]>,
     pub keymap: Keymap,
+    /// Which new shortcuts these settings have been given already.
+    pub keymap_revision: u32,
     /// Keyboard layout chosen by the user; `None` goes by `seen_layout`.
     pub layout: Option<Layout>,
     /// Layout worked out from typing.
@@ -125,6 +128,7 @@ impl Default for Settings {
             show_drafts: true,
             recent_colors: Vec::new(),
             keymap: Keymap::default(),
+            keymap_revision: 1,
             layout: None,
             seen_layout: Layout::English,
             avatar: Vec::new(),
@@ -161,11 +165,15 @@ impl Settings {
     pub fn load() -> Self {
         let saved: Option<serde_json::Value> =
             std::fs::read(settings_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+        let old_keys = saved.as_ref().is_some_and(|v| v.get("keymap_revision").is_none());
         // Settings from before there was a setup: not a first start.
         let older = saved.as_ref().is_some_and(|v| v.get("welcomed").is_none());
         let mut settings: Settings =
             saved.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         settings.welcomed |= older;
+        if old_keys {
+            settings.keymap.introduce(Action::Tool(Tool::Fill));
+        }
         settings.avatar = std::fs::read(avatar_path()).unwrap_or_default();
         settings
     }

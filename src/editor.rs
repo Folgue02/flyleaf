@@ -792,19 +792,14 @@ impl Editor {
         let current = if fill { shown.fill } else { Some(shown.line) };
         let sample = |c: Color32| adapt(fill_ink(c, fill && shown.see_through && shown.can_see_through), p.dark);
         let (icon, name, tip) = if fill {
-            (icons::PAINT_BUCKET, t("Fill"), t("Fill colour"))
+            (icons::DROP, t("Fill"), t("Colour of the paint bucket, or of the selected shape"))
         } else {
             (icons::PENCIL_LINE, t("Line"), t("Line colour"))
         };
+        let swatch_tip = if fill { t("Fill colour") } else { tip };
         let popup_id = ui.scope_id().with(("colours", fill));
         let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-        let button = ui
-            .add_enabled_ui(!fill || shown.takes_fill, |ui| {
-                theme::color_button(ui, icon, name, current.map(sample), open)
-            })
-            .inner
-            .on_hover_text(tip)
-            .on_disabled_hover_text(t("Only shapes, notes and windows can be filled."));
+        let button = theme::color_button(ui, icon, name, current.map(sample), open).on_hover_text(tip);
 
         let mut style = None;
         let popup = egui::Popup::from_toggle_button_response(&button)
@@ -832,7 +827,7 @@ impl Editor {
                 for row in COLORS {
                     ui.horizontal(|ui| {
                         for c in row {
-                            pick(ui, Some(hex(c)), tip);
+                            pick(ui, Some(hex(c)), swatch_tip);
                         }
                     });
                 }
@@ -840,7 +835,7 @@ impl Editor {
                     ui.label(RichText::new(t("Recent")).size(11.5).color(p.text_weak));
                     ui.horizontal(|ui| {
                         for c in &settings.recent_colors {
-                            pick(ui, Some(rgb3(*c)), tip);
+                            pick(ui, Some(rgb3(*c)), swatch_tip);
                         }
                     });
                 }
@@ -905,6 +900,10 @@ impl Editor {
         }
         if let Some(style) = style {
             self.canvas.set_style(&mut self.book, page.as_deref(), style);
+            // With nothing to colour yet, the next click says what to fill.
+            if fill && !shown.fills_selection {
+                self.canvas.tool = Tool::Fill;
+            }
         }
     }
 

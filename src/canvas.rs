@@ -22,6 +22,8 @@ pub enum Tool {
     Pan,
     Pen,
     Eraser,
+    /// The paint bucket.
+    Fill,
     Rect,
     Ellipse,
     Diamond,
@@ -43,7 +45,7 @@ pub enum Tool {
 }
 
 impl Tool {
-    pub const BASIC: [Tool; 4] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser];
+    pub const BASIC: [Tool; 5] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser, Tool::Fill];
     pub const SHAPES: [Tool; 7] = [
         Tool::Rect,
         Tool::Ellipse,
@@ -68,8 +70,9 @@ impl Tool {
         Tool::UiProgress,
     ];
 
-    /// The tools that sit directly on the toolbar, in display order.
-    pub const ALL: [Tool; 11] = [
+    /// The tools that sit directly on the toolbar, in the order they get their
+    /// default keys.
+    pub const ALL: [Tool; 12] = [
         Tool::Select,
         Tool::Pan,
         Tool::Pen,
@@ -81,6 +84,7 @@ impl Tool {
         Tool::Arrow,
         Tool::Text,
         Tool::Note,
+        Tool::Fill,
     ];
 
     pub fn name(self) -> &'static str {
@@ -89,6 +93,7 @@ impl Tool {
             Tool::Pan => t("Pan the page (or hold Space)"),
             Tool::Pen => t("Pen"),
             Tool::Eraser => t("Eraser"),
+            Tool::Fill => t("Paint bucket"),
             Tool::Rect => t("Rectangle"),
             Tool::Ellipse => t("Ellipse"),
             Tool::Diamond => t("Diamond"),
@@ -124,6 +129,7 @@ impl Tool {
             Tool::Pan => icons::HAND,
             Tool::Pen => icons::PENCIL_SIMPLE,
             Tool::Eraser => icons::ERASER,
+            Tool::Fill => icons::PAINT_BUCKET,
             Tool::Rect => icons::RECTANGLE,
             Tool::Ellipse => icons::CIRCLE,
             Tool::Diamond => icons::DIAMOND,
@@ -238,7 +244,8 @@ pub struct ShownStyle {
     pub fill: Option<Color32>,
     pub see_through: bool,
     pub width: f32,
-    pub takes_fill: bool,
+    /// Something selected can be filled.
+    pub fills_selection: bool,
     pub can_see_through: bool,
 }
 
@@ -265,6 +272,7 @@ pub struct Canvas {
     pub zoom: f32,
     pub selection: Vec<String>,
     stroke: Color32,
+    /// What the paint bucket holds; `None` takes fills away.
     fill: Option<Color32>,
     see_through: bool,
     width: f32,
@@ -293,7 +301,7 @@ impl Default for Canvas {
             zoom: 1.0,
             selection: Vec::new(),
             stroke: Color32::from_rgb(0x1E, 0x1E, 0x1E),
-            fill: None,
+            fill: Some(Color32::from_rgb(0xA5, 0xD8, 0xFF)),
             see_through: false,
             width: 2.0,
             font: 16.0,
@@ -341,6 +349,95 @@ fn stroke_points(el: &Element) -> Vec<Pos2> {
     el.points.iter().map(|n| pos2(el.x + n[0] * el.w, el.y + n[1] * el.h)).collect()
 }
 
+/// Whether a freehand line comes back to where it started, near enough to look
+/// like the outline of something.
+fn is_closed(pts: &[Pos2]) -> bool {
+    let (Some(first), Some(last)) = (pts.first(), pts.last()) else { return false };
+    let length: f32 = pts.windows(2).map(|w| w[0].distance(w[1])).sum();
+    pts.len() >= 4 && first.distance(*last) <= length * 0.15
+}
+
+/// Whether a point is inside the outline, whose ends are taken as joined.
+fn winds_around(outline: &[Pos2], p: Pos2) -> bool {
+    let mut winding = 0;
+    for (i, a) in outline.iter().enumerate() {
+        let b = outline[(i + 1) % outline.len()];
+        if (a.y <= p.y) != (b.y <= p.y) {
+            let x = a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x);
+            if x > p.x {
+                winding += if b.y > a.y { 1 } else { -1 };
+            }
+        }
+    }
+    winding != 0
+}
+
+/// Whether the paint bucket works on this element.
+fn fillable(el: &Element) -> bool {
+    el.kind.takes_fill() || (el.kind == Kind::Stroke && is_closed(&stroke_points(el)))
+}
+
+/// Whether a point is inside what a fill would colour.
+fn inside(el: &Element, p: Pos2) -> bool {
+    let r = el.rect();
+    let from_middle = (p - r.center()) / (r.size() / 2.0).max(Vec2::splat(0.01));
+    match el.kind {
+        _ if !r.contains(p) => false,
+        Kind::Ellipse => from_middle.length() <= 1.0,
+        Kind::Diamond => from_middle.x.abs() + from_middle.y.abs() <= 1.0,
+        Kind::Stroke => winds_around(&stroke_points(el), p),
+        _ => true,
+    }
+}
+
+/// Colour the inside of a freehand outline: slices between the heights of its
+/// points, which never overlap, so see-through colours stay even.
+fn paint_inside(painter: &Painter, outline: &[Pos2], color: Color32) {
+    const MOST: usize = 240;
+    let every = outline.len().div_ceil(MOST).max(1);
+    let pts: Vec<Pos2> = outline.iter().copied().step_by(every).collect();
+    let mut heights: Vec<f32> = pts.iter().map(|p| p.y).collect();
+    heights.sort_by(f32::total_cmp);
+    heights.dedup_by(|a, b| *a - *b < 0.01);
+    let clip = painter.clip_rect();
+    let mut mesh = egui::Mesh::default();
+    let mut edges: Vec<(f32, f32, i32)> = Vec::new();
+    for band in heights.windows(2) {
+        let (top, bottom) = (band[0], band[1]);
+        if bottom < clip.top() || top > clip.bottom() {
+            continue;
+        }
+        let middle = (top + bottom) / 2.0;
+        edges.clear();
+        for (i, a) in pts.iter().enumerate() {
+            let b = pts[(i + 1) % pts.len()];
+            if (a.y <= middle) != (b.y <= middle) {
+                let x = |y: f32| a.x + ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0) * (b.x - a.x);
+                edges.push((x(top), x(bottom), if b.y > a.y { 1 } else { -1 }));
+            }
+        }
+        edges.sort_by(|a, b| (a.0 + a.1).total_cmp(&(b.0 + b.1)));
+        let mut winding = 0;
+        let mut left = (0.0, 0.0);
+        for &(x_top, x_bottom, turn) in &edges {
+            if winding == 0 {
+                left = (x_top, x_bottom);
+            }
+            winding += turn;
+            if winding == 0 {
+                let first = mesh.vertices.len() as u32;
+                mesh.colored_vertex(pos2(left.0, top), color);
+                mesh.colored_vertex(pos2(x_top, top), color);
+                mesh.colored_vertex(pos2(left.1, bottom), color);
+                mesh.colored_vertex(pos2(x_bottom, bottom), color);
+                mesh.add_triangle(first, first + 1, first + 2);
+                mesh.add_triangle(first + 1, first + 2, first + 3);
+            }
+        }
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
 fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
     match el.kind {
         Kind::Line | Kind::Arrow => {
@@ -355,6 +452,7 @@ fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
             }
             let pts = stroke_points(el);
             pts.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= reach)
+                || (el.fill.is_some() && winds_around(&pts, p))
         }
         _ => el.rect().expand(tol).contains(p),
     }
@@ -458,6 +556,40 @@ impl Canvas {
         self.elements.iter().rev().find(|e| hit(e, p, tol)).map(|e| e.id.clone())
     }
 
+    /// What the paint bucket would fill here: the innermost outline around the
+    /// point that is not hidden behind something solid.
+    fn fill_target(&self, p: Pos2) -> Option<&Element> {
+        let mut best: Option<&Element> = None;
+        for el in self.elements.iter().rev().filter(|el| inside(el, p)) {
+            if fillable(el) && best.is_none_or(|b| el.rect().area() < b.rect().area()) {
+                best = Some(el);
+            }
+            let solid = match el.kind {
+                Kind::Rect | Kind::Ellipse | Kind::Diamond | Kind::Stroke => {
+                    el.fill.is_some_and(|f| f.is_opaque())
+                }
+                Kind::Line | Kind::Arrow | Kind::Text => false,
+                _ => true,
+            };
+            if solid {
+                break;
+            }
+        }
+        best
+    }
+
+    /// Empty the paint bucket at a point.
+    fn pour(&mut self, book: &mut Book, page: &str, at: Pos2) {
+        let Some(mut el) = self.fill_target(at).cloned() else { return };
+        let see_through = self.see_through && el.kind != Kind::Note;
+        let fill = self.fill.map(|c| fill_ink(c, see_through));
+        if el.fill != fill {
+            el.fill = fill;
+            book.put_element(page, &el);
+            self.commit(book, page);
+        }
+    }
+
     /// Centre of what is currently on screen, in page coordinates.
     pub fn view_center(&self) -> Pos2 {
         let c = self.last_rect.size() / 2.0 - self.pan;
@@ -484,19 +616,15 @@ impl Canvas {
             fill: self.fill,
             see_through: self.see_through,
             width: self.width,
-            takes_fill: match self.tool {
-                Tool::Select | Tool::Pan => true,
-                tool => matches!(tool.kind(), Some(Kind::Rect | Kind::Ellipse | Kind::Diamond)),
-            },
+            fills_selection: false,
             can_see_through: true,
         };
         if let Some(first) = picked.first() {
             shown.line = first.stroke;
             shown.width = first.width;
-            shown.can_see_through = picked.iter().any(|e| e.kind.takes_fill() && e.kind != Kind::Note);
-            let filled = picked.iter().find(|e| e.kind.takes_fill());
-            shown.takes_fill = filled.is_some();
-            if let Some(el) = filled {
+            if let Some(el) = picked.iter().find(|e| fillable(e)) {
+                shown.fills_selection = true;
+                shown.can_see_through = picked.iter().any(|e| fillable(e) && e.kind != Kind::Note);
                 shown.fill = el.fill.map(|c| fill_ink(c, false));
                 if let Some(fill) = el.fill {
                     shown.see_through = !fill.is_opaque();
@@ -524,11 +652,11 @@ impl Canvas {
             match style {
                 Style::Line(color) => el.stroke = color,
                 Style::Width(width) => el.width = width,
-                Style::Fill(color) if el.kind.takes_fill() => {
+                Style::Fill(color) if fillable(&el) => {
                     let see_through = el.fill.map_or(self.see_through, |f| !f.is_opaque());
                     el.fill = color.map(|c| fill_ink(c, see_through && !note));
                 }
-                Style::SeeThrough(on) if el.kind.takes_fill() && !note => {
+                Style::SeeThrough(on) if fillable(&el) && !note => {
                     el.fill = el.fill.map(|c| fill_ink(c, on));
                 }
                 Style::Fill(_) | Style::SeeThrough(_) => continue,
@@ -734,9 +862,6 @@ impl Canvas {
         el.z = self.top_z();
         el.fill = match kind {
             Kind::Note => Some(Color32::from_rgb(0xFF, 0xF2, 0xA8)),
-            Kind::Rect | Kind::Ellipse | Kind::Diamond => {
-                self.fill.map(|c| fill_ink(c, self.see_through))
-            }
             _ => None,
         };
         el.text = default_text(kind).to_owned();
@@ -1157,11 +1282,15 @@ impl Canvas {
             if resp.drag_started_by(PointerButton::Primary) {
                 let origin = ctx.input(|i| i.pointer.press_origin());
                 if let Some(start) = origin.map(|s| view.w(s)).or(pointer_w) {
+                    // A hand that moves while clicking still means a click.
+                    if self.tool == Tool::Fill {
+                        self.pour(book, page, start);
+                    }
                     self.drag = match self.tool {
                         Tool::Select => self.begin_select_drag(start, tol, shift),
                         Tool::Pen => Drag::Draw(vec![start]),
                         Tool::Eraser => Drag::Erase { any: false },
-                        Tool::Text | Tool::Pan => Drag::None,
+                        Tool::Text | Tool::Pan | Tool::Fill => Drag::None,
                         _ => Drag::Shape { start, cur: start },
                     };
                 }
@@ -1252,6 +1381,7 @@ impl Canvas {
                                 self.commit(book, page);
                             }
                         }
+                        Tool::Fill => self.pour(book, page, at),
                         Tool::Pan => {}
                         tool => {
                             if let Some(kind) = tool.kind() {
@@ -1594,6 +1724,10 @@ impl Canvas {
             Tool::Text => CursorIcon::Text,
             // The eraser shows when it is over something it would remove.
             Tool::Eraser if over.is_some() => CursorIcon::NotAllowed,
+            Tool::Fill if hover.is_some_and(|at| self.fill_target(at).is_some()) => {
+                CursorIcon::PointingHand
+            }
+            Tool::Fill => CursorIcon::Default,
             Tool::Pan => CursorIcon::Grab,
             _ => CursorIcon::Crosshair,
         }
@@ -1785,6 +1919,9 @@ fn paint_element(
         }
         Kind::Stroke => {
             let pts: Vec<Pos2> = stroke_points(el).into_iter().map(|w| view.s(w)).collect();
+            if let Some(fill) = fill {
+                paint_inside(painter, &smooth(&pts), fill);
+            }
             paint_pencil(painter, &pts, line.width, line.color);
         }
         Kind::Text => {

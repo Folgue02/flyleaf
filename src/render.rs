@@ -152,6 +152,13 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             let points: Vec<egui::Pos2> =
                 el.points.iter().map(|p| egui::pos2(el.x + p[0] * el.w, el.y + p[1] * el.h)).collect();
             let line = crate::canvas::pencil(&points, el.width.max(0.5));
+            if el.fill.is_some() {
+                let mut outline = String::new();
+                for (p, _) in &line {
+                    let _ = write!(outline, "{:.1},{:.1} ", p.x, p.y);
+                }
+                let _ = writeln!(out, r#"<polygon points="{outline}" fill="{fill}" fill-rule="nonzero" stroke="none"/>"#);
+            }
             let _ = writeln!(out, r#"<g fill="none" stroke="{ink}" stroke-linecap="round" stroke-linejoin="round">"#);
             // Pieces of one width each: many short ones at the thin ends and
             // a single long one in between.
