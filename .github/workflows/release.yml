@@ -1,13 +1,12 @@
-# Builds the installers for Windows, macOS and Linux.
+# Releases are built and published with packaging/release.sh. Only the macOS
+# version is built here, because that needs a Mac.
 #
-#   pushing release/* or hotfix/*  builds them as a trial, to download from the run
-#   pushing a tag such as v0.1.0   builds them and publishes a GitHub release
-#   "Run workflow" on GitHub       builds them as a trial, from any branch
+#   pushing a tag such as v1.2.0   builds the .dmg and adds it to that release
+#   "Run workflow" on GitHub       builds all three systems, to download from the run
 name: Release
 
 on:
   push:
-    branches: ["release/**", "hotfix/**"]
     tags: ["v*"]
   workflow_dispatch:
 
@@ -19,8 +18,14 @@ concurrency:
   cancel-in-progress: ${{ github.ref_type == 'branch' }}
 
 jobs:
-  version:
-    runs-on: ubuntu-24.04
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        name: ${{ fromJSON(github.ref_type == 'tag' && '["macos"]' || '["windows", "macos", "linux"]') }}
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.name == 'linux' && 'ubuntu-24.04' || format('{0}-latest', matrix.name) }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: The tag must match the version in Cargo.toml
@@ -32,26 +37,6 @@ jobs:
             exit 1
           fi
 
-  build:
-    needs: version
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: windows
-            os: windows-latest
-            result: packaging/windows/out/*.exe
-          - name: macos
-            os: macos-latest
-            result: packaging/macos/out/*.dmg
-          - name: linux
-            os: ubuntu-24.04
-            result: packaging/linux/out/*.tar.gz
-    name: ${{ matrix.name }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v7
       - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal
@@ -82,7 +67,10 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
-          path: ${{ matrix.result }}
+          path: |
+            packaging/windows/out/*.exe
+            packaging/macos/out/*.dmg
+            packaging/linux/out/*.tar.gz
           if-no-files-found: error
 
   publish:
@@ -96,13 +84,16 @@ jobs:
         with:
           path: files
           merge-multiple: true
-      - name: Publish the release
+      - name: Add the macOS version to the release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           cd files
-          sha256sum -- * > SHA256SUMS.txt
-          set -- --verify-tag --generate-notes --title "Flyleaf ${GITHUB_REF_NAME#v}"
-          case "$GITHUB_REF_NAME" in *-*) set -- "$@" --prerelease ;; esac
-          gh release create "$GITHUB_REF_NAME" ./* "$@"
+          # packaging/release.sh has normally made the release by now.
+          gh release view "$GITHUB_REF_NAME" > /dev/null ||
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --title "Flyleaf ${GITHUB_REF_NAME#v}"
+          gh release download "$GITHUB_REF_NAME" --pattern SHA256SUMS.txt --dir .. || true
+          sums=$(grep -v '\.dmg$' ../SHA256SUMS.txt 2> /dev/null || true)
+          { [ -z "$sums" ] || printf '%s\n' "$sums"; sha256sum -- *.dmg; } > SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" ./*.dmg SHA256SUMS.txt --clobber
