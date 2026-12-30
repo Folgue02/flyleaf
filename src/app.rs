@@ -865,13 +865,14 @@ impl App {
                     let page = editor.page.as_ref().and_then(|id| {
                         outline.iter().flat_map(|c| &c.pages).find(|page| &page.id == id)
                     });
-                    let question = match page {
-                        Some(page) => tf(
-                            "Look at the page \"{page}\" in my Flyleaf book \"{book}\".",
-                            &[("page", &page.title), ("book", &book)],
-                        ),
-                        None => tf("Look at my Flyleaf book \"{book}\".", &[("book", &book)]),
-                    };
+                    // With the names the user has in front of them.
+                    let names = [("book", &book as &dyn std::fmt::Display)];
+                    let mut examples = vec![tf("Summarize my Flyleaf book \"{book}\".", &names)];
+                    if let Some(page) = page {
+                        let names = [names[0], ("page", &page.title)];
+                        examples.insert(0, tf("What do you think of the page \"{page}\" in my Flyleaf book \"{book}\"?", &names));
+                        examples.push(tf("What is missing on the page \"{page}\"? Leave comments on it.", &names));
+                    }
                     let ready = connections.any_connected();
                     let (clicked, x) = theme::dialog(ctx, "dlg-claude", t("Ask Claude"), 480.0, |ui| {
                         let weak = pal(ui).text_weak;
@@ -886,25 +887,16 @@ impl App {
                         connections.show(ui);
                         if ready {
                             ui.add_space(6.0);
-                            ui.label(RichText::new(t("Your question")).strong());
-                            let mut shown = question.as_str();
-                            ui.add(TextEdit::multiline(&mut shown).desired_rows(2).desired_width(f32::INFINITY));
-                            hint(ui, t("Paste this into Claude and add what you want to know. You can also ask it to leave comments on the page."));
-                        }
-                        let buttons: &[&str] = if ready { &["Copy question", "Close"] } else { &["Close"] };
-                        theme::dialog_buttons(ui, buttons)
-                    });
-                    match clicked {
-                        Some(0) if ready => {
-                            ctx.copy_text(question);
-                            if let Some(editor) = &mut self.editor {
-                                editor.notice = Some(t("The question was copied. Paste it into Claude.").to_owned());
+                            ui.label(RichText::new(t("How to use it")).strong());
+                            ui.label(t("Open Claude and ask about your books in your own words. For example:"));
+                            for example in &examples {
+                                example_line(ui, example);
                             }
-                            close = true;
+                            hint(ui, t("Claude finds the book and the page by their names. Its comments appear under Comments."));
                         }
-                        Some(_) => close = true,
-                        None => {}
-                    }
+                        theme::dialog_buttons(ui, &["Close"])
+                    });
+                    close |= clicked.is_some();
                     close |= x;
                 }
             },
@@ -1041,6 +1033,19 @@ impl App {
             self.dialog = Some(dialog);
         }
     }
+}
+
+/// Something one could say to Claude: set off like a quotation, so that it
+/// does not look like a field to fill in.
+fn example_line(ui: &mut Ui, text: &str) {
+    let p = pal(ui);
+    let row = ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        let text = RichText::new(text).italics().color(p.text_weak);
+        ui.add(egui::Label::new(text).wrap().selectable(false));
+    });
+    let rect = row.response.rect;
+    ui.painter().vline(rect.left() + 5.0, rect.y_range(), Stroke::new(2.0, p.border));
 }
 
 fn share_contents(ui: &mut Ui, editor: &Editor, password: &mut String) -> Option<ShareCmd> {
