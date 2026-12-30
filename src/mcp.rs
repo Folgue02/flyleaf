@@ -264,6 +264,7 @@ pub fn run() {
         let news = updated && hello.is_some();
         if msg.get("method").and_then(Value::as_str) == Some("initialize") {
             if let Some(name) = msg.pointer("/params/clientInfo/name").and_then(Value::as_str) {
+                crate::assistants::started_by(name);
                 // "claude-ai" and friends read better as a person-like name.
                 author = if name.to_ascii_lowercase().contains("claude") { "Claude".to_owned() } else { name.to_owned() };
             }

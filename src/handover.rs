@@ -65,7 +65,7 @@ impl Handover {
             return false;
         }
         match Newer::start(program, hello) {
-            Ok(newer) => {
+            Ok((newer, _)) => {
                 self.newer = Some(newer);
                 self.current = Some(now);
                 self.failed = None;
@@ -92,6 +92,19 @@ impl Handover {
     }
 }
 
+/// The version of another copy of Flyleaf. `None` if it does not work.
+pub fn version_of(program: &Path) -> Option<String> {
+    let hello = json!({
+        "jsonrpc": "2.0",
+        "id": "flyleaf-hello",
+        "method": "initialize",
+        "params": { "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": { "name": "flyleaf" } },
+    });
+    let (_, answer) = Newer::start(program, Some(&hello.to_string())).ok()?;
+    let answer: Value = serde_json::from_str(&answer).ok()?;
+    Some(answer.pointer("/result/serverInfo/version")?.as_str()?.to_owned())
+}
+
 struct Newer {
     child: Child,
     input: ChildStdin,
@@ -99,7 +112,8 @@ struct Newer {
 }
 
 impl Newer {
-    fn start(program: &Path, hello: Option<&str>) -> Result<Newer> {
+    /// Also returns its answer to `hello`.
+    fn start(program: &Path, hello: Option<&str>) -> Result<(Newer, String)> {
         let mut command = Command::new(program);
         command.arg("mcp").env(STARTED, "1").stdin(Stdio::piped()).stdout(Stdio::piped());
         #[cfg(windows)]
@@ -129,17 +143,17 @@ impl Newer {
         let id = serde_json::from_str::<Value>(first)?.get("id").cloned().unwrap_or(Value::Null);
         newer.send(first)?;
         let until = Instant::now() + PATIENCE;
-        loop {
+        let answer = loop {
             let left = until.saturating_duration_since(Instant::now());
             let line = newer.output.recv_timeout(left).map_err(|_| anyhow!("it did not answer"))?;
             if answers(&line, &id) {
-                break;
+                break line;
             }
-        }
+        };
         if hello.is_some() {
             newer.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }).to_string())?;
         }
-        Ok(newer)
+        Ok((newer, answer))
     }
 
     fn send(&mut self, line: &str) -> std::io::Result<()> {

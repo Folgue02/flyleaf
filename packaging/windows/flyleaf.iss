@@ -68,6 +68,10 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
+[UninstallRun]
+; Takes Flyleaf out of Claude's settings again.
+Filename: "{app}\{#AppExe}"; Parameters: "disconnect"; Flags: runhidden; RunOnceId: "Disconnect"
+
 [UninstallDelete]
 Type: files; Name: "{app}\flyleaf.old-*.exe"
 

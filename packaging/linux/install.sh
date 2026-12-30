@@ -62,6 +62,11 @@ refresh() {
 }
 
 if [ "$uninstall" -eq 1 ]; then
+    # Take it out of Claude's settings again. With the program that came with
+    # this script, as an older installed one does not know how.
+    if [ -z "${DESTDIR:-}" ] && [ "$(id -u)" -ne 0 ] && [ -x "$root/bin/flyleaf" ]; then
+        "$root/bin/flyleaf" disconnect "$bin/flyleaf" || true
+    fi
     # Only ever these named files, never a directory.
     rm -f -- "${bin:?}/flyleaf" "${apps:?}/flyleaf.desktop" "${icons:?}/scalable/apps/flyleaf.svg"
     rm -f -- "${dest:?}/share/licenses/flyleaf/PatrickHand-OFL.txt" "${dest:?}/share/licenses/flyleaf/LICENSE"

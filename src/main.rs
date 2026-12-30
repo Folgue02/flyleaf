@@ -61,6 +61,11 @@ fn main() -> eframe::Result {
         mcp::run();
         return Ok(());
     }
+    // Run by the uninstallers, with the program to forget if it is another.
+    if std::env::args().nth(1).as_deref() == Some("disconnect") {
+        assistants::forget_program(std::env::args().nth(2));
+        return Ok(());
+    }
     // The window and taskbar icon. Installed copies also get one from the
     // desktop entry (Linux), the executable (Windows) or the bundle (macOS).
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icons/flyleaf-256.png"))
