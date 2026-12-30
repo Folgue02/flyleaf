@@ -119,6 +119,8 @@ enum OutlineAction {
     MovePageTo(String, String),
     AddPage(String),
     Select(String),
+    /// Go to where this person's cursor is.
+    Visit(u64),
     MovePage(String, i32),
 }
 
@@ -828,6 +830,7 @@ impl Editor {
         let show = fit(&parts, &order, gap, theme::bar_button_width(ui, icons::DOTS_THREE), room - fixed);
 
         let mut clicked = None;
+        let mut visit = None;
         let button = |ui: &mut Ui, i: usize| {
             let item: &BarItem = &items[i];
             if show[i] == Show::Menu {
@@ -904,12 +907,23 @@ impl Editor {
                                 let names: Vec<&str> =
                                     session.peers.values().skip(faces).map(|peer| peer.name.as_str()).collect();
                                 let rest = RichText::new(format!("+{}", people - faces)).color(p.title_text);
-                                ui.label(rest).on_hover_text(names.join("\n"));
+                                let rest = ui.add(Label::new(rest).sense(Sense::click())).on_hover_text(names.join("\n"));
+                                egui::Popup::menu(&rest).show(|ui| {
+                                    for (id, peer) in session.peers.iter().skip(faces) {
+                                        let label = tf("Go to {name}'s cursor", &[("name", &peer.name)]);
+                                        if ui.button(label).clicked() {
+                                            visit = Some(*id);
+                                        }
+                                    }
+                                });
                             }
-                            for peer in session.peers.values().take(faces) {
+                            for (id, peer) in session.peers.iter().take(faces) {
                                 let pic = self.avatars.get(ui.ctx(), &peer.avatar);
                                 let color = rgb3(peer.color);
-                                theme::avatar(ui, 26.0, &peer.name, color, pic.as_ref(), &peer.name);
+                                let face = theme::avatar(ui, 26.0, &peer.name, color, pic.as_ref(), &peer.name);
+                                if wants_to_go(&face.interact(Sense::click()), &peer.name) {
+                                    visit = Some(*id);
+                                }
                             }
                             let pic = self.avatars.get(ui.ctx(), &settings.avatar);
                             let me = settings.color32();
@@ -930,6 +944,9 @@ impl Editor {
         if let Some(command) = clicked {
             let ctx = ui.ctx().clone();
             self.run(&ctx, command, settings, out);
+        }
+        if let Some(person) = visit {
+            self.go_to_person(person);
         }
     }
 
@@ -1441,11 +1458,20 @@ impl Editor {
                             }
                             if let Some(session) = &self.session {
                                 let mut x = row.rect.right() - 4.0 - badge;
-                                for peer in session.peers.values().filter(|peer| peer.page == page.id) {
+                                for (id, peer) in session.peers.iter().filter(|(_, peer)| peer.page == page.id) {
                                     let at = Pos2::new(x - 18.0, row.rect.center().y - 9.0);
                                     let spot = egui::Rect::from_min_size(at, vec2(18.0, 18.0));
                                     let pic = self.avatars.get(ui.ctx(), &peer.avatar);
                                     theme::paint_avatar(ui, spot, &peer.name, rgb3(peer.color), pic.as_ref());
+                                    let face = ui.interact(spot, ui.scope_id().with(("face", &page.id, id)), Sense::click());
+                                    let face = face.on_hover_text(peer.name.as_str());
+                                    // One click is still one on the page.
+                                    if face.clicked() {
+                                        action = Some(OutlineAction::Select(page.id.clone()));
+                                    }
+                                    if wants_to_go(&face, &peer.name) {
+                                        action = Some(OutlineAction::Visit(*id));
+                                    }
                                     x -= 20.0;
                                 }
                             }
@@ -1515,6 +1541,7 @@ impl Editor {
             Some(OutlineAction::AddChapter(parent)) => out.dialog = Some(new_section_dialog(outline, parent)),
             Some(OutlineAction::AddPage(chapter)) => out.dialog = Some(new_page_dialog(outline, chapter)),
             Some(OutlineAction::Select(page)) => self.page = Some(page),
+            Some(OutlineAction::Visit(person)) => self.go_to_person(person),
             Some(OutlineAction::MovePage(page, delta)) => self.book.move_page(&page, delta),
             Some(OutlineAction::MovePageTo(page, chapter)) => self.book.move_page_to(&page, &chapter),
             Some(OutlineAction::MoveChapter(chapter, delta)) => self.book.move_chapter(&chapter, delta),
@@ -1568,6 +1595,30 @@ impl Editor {
         }
         self.page = Some(page.to_owned());
         self.comment_section = None;
+    }
+
+    /// The people in this session, for the finder.
+    pub fn people_entries(&self) -> Vec<Entry<u64>> {
+        let entry = |(id, peer): (&u64, &crate::net::Peer)| Entry {
+            icon: icons::USER,
+            name: peer.name.clone(),
+            place: t("People").to_owned(),
+            keys: String::new(),
+            value: *id,
+        };
+        self.session.iter().flat_map(|session| session.peers.iter().map(entry)).collect()
+    }
+
+    /// Go to where somebody's cursor is. Only once: it is not followed.
+    pub fn go_to_person(&mut self, id: u64) {
+        let Some(peer) = self.session.as_ref().and_then(|session| session.peers.get(&id)) else { return };
+        let (name, page, seen) = (peer.name.clone(), peer.page.clone(), peer.seen.clone());
+        self.go_to(&page);
+        let here = self.page.as_ref() == Some(&page);
+        match seen {
+            Some((on, x, y)) if here && on == page => self.canvas.center_on(Pos2::new(x, y)),
+            _ => self.notice = Some(tf("{name} is not pointing at a page right now", &[("name", &name)])),
+        }
     }
 
     /// The actions that can be done right now.
@@ -1825,6 +1876,7 @@ impl Editor {
         let p = pal(ui);
         let frame = Frame::new().fill(p.panel);
         let most = self.widest(ui, &[]).clamp(200.0, 440.0);
+        let mut visit = None;
         let panel = Panel::right("ed-chat")
             .default_size(260.0)
             .size_range(200.0..=most)
@@ -1901,12 +1953,17 @@ impl Editor {
                     ui,
                     |ui| {
                         if let Some(session) = &self.session {
-                            for peer in session.peers.values() {
+                            for (id, peer) in &session.peers {
                                 ui.horizontal(|ui| {
                                     let pic = self.avatars.get(ui.ctx(), &peer.avatar);
                                     let color = rgb3(peer.color);
-                                    theme::avatar(ui, 22.0, &peer.name, color, pic.as_ref(), &peer.name);
-                                    ui.label(RichText::new(peer.name.as_str()).size(12.0));
+                                    let face = theme::avatar(ui, 22.0, &peer.name, color, pic.as_ref(), &peer.name);
+                                    let name = RichText::new(peer.name.as_str()).size(12.0);
+                                    let name = ui.add(Label::new(name).sense(Sense::click()));
+                                    let on_face = wants_to_go(&face.interact(Sense::click()), &peer.name);
+                                    if wants_to_go(&name, &peer.name) || on_face {
+                                        visit = Some(*id);
+                                    }
                                 });
                             }
                             if !session.peers.is_empty() {
@@ -2042,14 +2099,22 @@ impl Editor {
                                     ui.painter().galley(at, body, ink);
 
                                     if !mine && first {
-                                        let picture = self
+                                        let sender = self
                                             .session
                                             .iter()
-                                            .flat_map(|s| s.peers.values())
-                                            .find(|peer| peer.name == line.name && peer.color == line.color)
-                                            .and_then(|peer| self.avatars.get(ui.ctx(), &peer.avatar));
+                                            .flat_map(|s| &s.peers)
+                                            .find(|(_, peer)| peer.name == line.name && peer.color == line.color);
+                                        let picture =
+                                            sender.and_then(|(_, peer)| self.avatars.get(ui.ctx(), &peer.avatar));
                                         let spot = egui::Rect::from_min_size(top_of_run, vec2(24.0, 24.0));
                                         theme::paint_avatar(ui, spot, &line.name, color, picture.as_ref());
+                                        if let Some((id, peer)) = sender {
+                                            let face =
+                                                ui.interact(spot, ui.scope_id().with(("face", index)), Sense::click());
+                                            if wants_to_go(&face, &peer.name) {
+                                                visit = Some(*id);
+                                            }
+                                        }
                                     }
                                 }
                             });
@@ -2057,7 +2122,24 @@ impl Editor {
                 );
             });
         self.side_widths[Side::Talk as usize] = panel.response.rect.width();
+        if let Some(person) = visit {
+            self.go_to_person(person);
+        }
     }
+}
+
+/// Whether somebody's picture was double-clicked, or the same was chosen from
+/// its menu.
+fn wants_to_go(face: &egui::Response, name: &str) -> bool {
+    let mut go = face.double_clicked();
+    face.clone().on_hover_text(t("Double-click to go to their cursor"));
+    face.context_menu(|ui| {
+        if ui.button(tf("Go to {name}'s cursor", &[("name", &name)])).clicked() {
+            go = true;
+            ui.close();
+        }
+    });
+    go
 }
 
 /// A section's name in a menu, set in to show how deep it is.

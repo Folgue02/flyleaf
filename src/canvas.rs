@@ -836,7 +836,12 @@ impl Canvas {
     pub fn zoom_by(&mut self, factor: f32) {
         let center = self.view_center();
         self.zoom = (self.zoom * factor).clamp(0.1, 8.0);
-        self.pan = self.last_rect.size() / 2.0 - center.to_vec2() * self.zoom;
+        self.center_on(center);
+    }
+
+    /// Bring this place to the middle of the screen.
+    pub fn center_on(&mut self, at: Pos2) {
+        self.pan = self.last_rect.size() / 2.0 - at.to_vec2() * self.zoom;
     }
 
     pub fn reset_view(&mut self) {
