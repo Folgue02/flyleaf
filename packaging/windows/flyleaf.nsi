@@ -43,6 +43,7 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "Flyleaf License 1.0"
 
 !define MUI_ICON "${ROOT}/packaging/icons/flyleaf.ico"
 !define MUI_UNICON "${ROOT}/packaging/icons/flyleaf.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "side.bmp"
 !define MUI_ABORTWARNING
 
 !insertmacro MUI_PAGE_DIRECTORY
@@ -125,6 +126,48 @@ Function .onInit
   ${EndIf}
 FunctionEnd
 
+; Remove a program. If Claude is still running it, it cannot be deleted, but it
+; can be moved to where Windows cleans up.
+!macro DROP file
+  Delete "${file}"
+  ${If} ${FileExists} "${file}"
+    GetTempFileName $R7
+    Delete "$R7"
+    Rename "${file}" "$R7"
+  ${EndIf}
+!macroend
+
+!macro DROP_PROGRAMS folder
+  !insertmacro DROP "${folder}\flyleaf.exe"
+  FindFirst $R8 $R9 "${folder}\flyleaf.old-*.exe"
+  ${DoWhile} $R9 != ""
+    !insertmacro DROP "${folder}\$R9"
+    FindNext $R8 $R9
+  ${Loop}
+  FindClose $R8
+!macroend
+
+; Remove what was installed in another folder than the one chosen now.
+Function LeaveFolder
+  Exch $0
+  Push $1
+  ; The same folder can be written in several ways, so try it out.
+  FileOpen $1 "$INSTDIR\here.tmp" w
+  FileClose $1
+  ${IfNot} ${FileExists} "$0\here.tmp"
+  ${AndIf} ${FileExists} "$INSTDIR\here.tmp"
+    !insertmacro DROP_PROGRAMS "$0"
+    Delete "$0\LICENSE.txt"
+    Delete "$0\licenses\PatrickHand-OFL.txt"
+    RMDir "$0\licenses"
+    Delete "$0\uninstall.exe"
+    RMDir "$0"
+  ${EndIf}
+  Delete "$INSTDIR\here.tmp"
+  Pop $1
+  Pop $0
+FunctionEnd
+
 ; Asked once only: a folder window called "Flyleaf" looks the same from here.
 !macro ASK_TO_CLOSE
   FindWindow $0 "" "Flyleaf"
@@ -143,6 +186,12 @@ Function RemoveOldForEveryone
   ${AndIf} ${FileExists} "$0\unins000.exe"
     MessageBox MB_OKCANCEL|MB_ICONINFORMATION "$(RemoveOld)" /SD IDOK IDOK +2
     Quit
+    ; Its icon on the desktop goes with it.
+    SetShellVarContext all
+    ${If} ${FileExists} "$DESKTOP\Flyleaf.lnk"
+      StrCpy $R1 "yes"
+    ${EndIf}
+    SetShellVarContext current
     ExecShell "" "$0\unins000.exe" "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART"
     ; It carries on in a second program, so wait for its entry to go.
     StrCpy $1 0
@@ -164,7 +213,9 @@ FunctionEnd
 
 Section
   !insertmacro ASK_TO_CLOSE
+  StrCpy $R1 ""
   Call RemoveOldForEveryone
+  ReadRegStr $R2 HKCU "${ENTRY}" "InstallLocation"
 
   SetOutPath "$INSTDIR"
   ; Claude keeps Flyleaf running in the background while it is connected.
@@ -208,6 +259,14 @@ Section
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   CreateShortcut "$SMPROGRAMS\Flyleaf.lnk" "$INSTDIR\flyleaf.exe"
+  ${If} $R1 != ""
+  ${OrIf} ${FileExists} "$DESKTOP\Flyleaf.lnk"
+    CreateShortcut "$DESKTOP\Flyleaf.lnk" "$INSTDIR\flyleaf.exe"
+  ${EndIf}
+  ${If} $R2 != ""
+    Push $R2
+    Call LeaveFolder
+  ${EndIf}
 
   ; The list of installed apps in Windows.
   WriteRegStr HKCU "${ENTRY}" "DisplayName" "Flyleaf"
@@ -228,16 +287,8 @@ Section
     Delete "$0\unins000.exe"
     Delete "$0\unins000.dat"
     Delete "$0\unins000.msg"
-    ${GetParent} "$0\flyleaf.exe" $1
-    ${GetParent} "$INSTDIR\flyleaf.exe" $2
-    ${If} "$1" != "$2"
-    ${AndIf} "$1" != "$2\"
-      Delete "$0\flyleaf.exe"
-      Delete "$0\LICENSE.txt"
-      Delete "$0\licenses\PatrickHand-OFL.txt"
-      RMDir "$0\licenses"
-      RMDir "$0"
-    ${EndIf}
+    Push $0
+    Call LeaveFolder
     DeleteRegKey HKCU "${OLD_ENTRY}"
   ${EndIf}
 SectionEnd
@@ -258,14 +309,7 @@ Section "Uninstall"
     Pop $0
   ${EndIf}
 
-  Delete "$INSTDIR\flyleaf.old-*.exe"
-  Delete "$INSTDIR\flyleaf.exe"
-  ${If} ${FileExists} "$INSTDIR\flyleaf.exe"
-    ; Claude is still running it. It can be moved to where Windows cleans up.
-    GetTempFileName $0
-    Delete "$0"
-    Rename "$INSTDIR\flyleaf.exe" "$0"
-  ${EndIf}
+  !insertmacro DROP_PROGRAMS "$INSTDIR"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\licenses\PatrickHand-OFL.txt"
   RMDir "$INSTDIR\licenses"
