@@ -8,8 +8,10 @@
 # A release starts from develop. Nothing leaves this computer until the files
 # are built and you have said yes. If it stops halfway, run it again.
 #
-# macOS programs can only be built on a Mac, so GitHub does that part: the tag
-# starts .github/workflows/release.yml, which adds the .dmg some minutes later.
+# macOS programs can only be built on a Mac. To add one to a release, run this
+# there afterwards:
+#   packaging/macos/build-dmg.sh --universal
+#   gh release upload v1.2.0 packaging/macos/out/Flyleaf-1.2.0.dmg
 #
 # Uses half of the processor's cores; JOBS=12 packaging/release.sh ... for more.
 #
@@ -146,4 +148,4 @@ trap 'echo "Not finished. To continue: git push origin main develop $tag; then g
 step "Uploading"
 git push origin main develop "$tag"
 gh release create "$tag" "$dist"/* --repo "$repo" --verify-tag --generate-notes --title "Flyleaf $version"
-echo "The macOS version follows when GitHub has built it, in about 15 minutes."
+echo "Published: https://github.com/$repo/releases/tag/$tag"
