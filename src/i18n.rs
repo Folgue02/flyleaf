@@ -325,7 +325,7 @@ static TEXTS: &[[&str; 4]] = &[
     ["Arrow", "Pfeil", "Flecha", "Freccia"],
     ["Text", "Text", "Texto", "Testo"],
     ["Formatted note", "Formatierte Notiz", "Nota con formato", "Nota formattata"],
-    ["Write here: # title, **bold**, - list, - [ ] to do", "Schreib hier: # Titel, **fett**, - Liste, - [ ] Aufgabe", "Escribe aquí: # título, **negrita**, - lista, - [ ] tarea", "Scrivi qui: # titolo, **grassetto**, - elenco, - [ ] attività"],
+    ["# title, **bold**, - list, - [ ] to do", "# Titel, **fett**, - Liste, - [ ] Aufgabe", "# título, **negrita**, - lista, - [ ] tarea", "# titolo, **grassetto**, - elenco, - [ ] attività"],
     ["Sticky note", "Haftnotiz", "Nota adhesiva", "Nota adesiva"],
     ["Window", "Fenster", "Ventana", "Finestra"],
     ["Button", "Schaltfläche", "Botón", "Pulsante"],

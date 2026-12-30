@@ -2028,7 +2028,8 @@ impl Canvas {
             let texture = self.textures.get(&shown.blob).and_then(|t| t.as_ref());
             let skip_text = editing_id.as_deref() == Some(el.id.as_str());
             paint_element(painter, view, &shown, p, skip_text, texture);
-            if selected {
+            // A formatted note grows while it is written: no frame until then.
+            if selected && !(skip_text && el.kind == Kind::Doc) {
                 paint_selection(painter, view, &shown, p, self.selection.len() == 1);
             }
         }
@@ -2144,7 +2145,7 @@ impl Canvas {
                         .desired_rows(1)
                         .desired_width(area.width());
                     let editor = if el.kind == Kind::Doc {
-                        let hint = t("Write here: # title, **bold**, - list, - [ ] to do");
+                        let hint = t("# title, **bold**, - list, - [ ] to do");
                         editor.hint_text(RichText::new(hint).font(page_font(size)))
                     } else {
                         editor
