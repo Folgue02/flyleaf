@@ -53,6 +53,8 @@ pub enum Kind {
     Line,
     Arrow,
     Text,
+    /// A note with formatting, written as Markdown.
+    Doc,
     Note,
     Image,
     UiWindow,
@@ -78,6 +80,7 @@ impl Kind {
             Kind::Line => "line",
             Kind::Arrow => "arrow",
             Kind::Text => "text",
+            Kind::Doc => "doc",
             Kind::Note => "note",
             Kind::Image => "image",
             Kind::UiWindow => "ui-window",
@@ -103,6 +106,7 @@ impl Kind {
             "line" => Kind::Line,
             "arrow" => Kind::Arrow,
             "text" => Kind::Text,
+            "doc" => Kind::Doc,
             "note" => Kind::Note,
             "image" => Kind::Image,
             "ui-window" => Kind::UiWindow,
@@ -141,10 +145,16 @@ impl Kind {
                 | Kind::Ellipse
                 | Kind::Diamond
                 | Kind::Note
+                | Kind::Doc
                 | Kind::UiWindow
                 | Kind::UiPanel
                 | Kind::UiTabs
         )
+    }
+
+    /// Paper to write on: always solid, and filled as a whole.
+    pub fn is_paper(self) -> bool {
+        matches!(self, Kind::Note | Kind::Doc)
     }
 
     pub fn is_widget(self) -> bool {
@@ -181,6 +191,7 @@ impl Kind {
             Kind::Line => "Line",
             Kind::Arrow => "Arrow",
             Kind::Text => "Text",
+            Kind::Doc => "Formatted note",
             Kind::Note => "Sticky note",
             Kind::Image => "Picture",
             Kind::UiWindow => "Window",

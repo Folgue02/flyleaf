@@ -45,6 +45,7 @@ mod handover;
 mod i18n;
 mod keys;
 mod library;
+mod markdown;
 mod mcp;
 mod net;
 mod picker;

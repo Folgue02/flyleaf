@@ -105,7 +105,7 @@ fn describe(el: &Element, els: &[Element]) -> String {
         out.push_str(", disabled");
     }
     let _ = write!(out, " — at ({:.0}, {:.0}), size {:.0} × {:.0}", r.left(), r.top(), r.width(), r.height());
-    if !el.kind.is_widget() && !matches!(el.kind, Kind::Image | Kind::Note | Kind::Text) {
+    if !el.kind.is_widget() && !matches!(el.kind, Kind::Image | Kind::Note | Kind::Doc | Kind::Text) {
         if let Some(fill) = el.fill {
             let _ = write!(out, ", fill {}", hex(fill));
             if !fill.is_opaque() {

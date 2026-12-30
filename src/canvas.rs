@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use egui::{
     CornerRadius,
-    Align2, Color32, CursorIcon, Id, Key, Painter, PointerButton, Pos2, Rect, Sense, Shape,
+    Align2, Color32, CursorIcon, Id, Key, Painter, PointerButton, Pos2, Rect, RichText, Sense, Shape,
     Stroke, StrokeKind, TextEdit, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
@@ -15,6 +15,7 @@ use crate::book::{Book, Element, Kind, new_id};
 use crate::flood::{self, Barrier};
 use crate::i18n::{t, tf};
 use crate::keys::{Action, Keymap, Layout};
+use crate::markdown;
 use crate::theme::{self, Palette, font, page_font, pal};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +32,8 @@ pub enum Tool {
     Line,
     Arrow,
     Text,
+    /// A note with formatting.
+    Doc,
     Note,
     UiWindow,
     UiButton,
@@ -47,13 +50,14 @@ pub enum Tool {
 
 impl Tool {
     pub const BASIC: [Tool; 5] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser, Tool::Fill];
-    pub const SHAPES: [Tool; 7] = [
+    pub const SHAPES: [Tool; 8] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Diamond,
         Tool::Line,
         Tool::Arrow,
         Tool::Text,
+        Tool::Doc,
         Tool::Note,
     ];
     /// Interface widgets, offered from the Widgets menu.
@@ -73,7 +77,7 @@ impl Tool {
 
     /// The tools that sit directly on the toolbar, in the order they get their
     /// default keys.
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 13] = [
         Tool::Select,
         Tool::Pan,
         Tool::Pen,
@@ -86,6 +90,7 @@ impl Tool {
         Tool::Text,
         Tool::Note,
         Tool::Fill,
+        Tool::Doc,
     ];
 
     pub fn name(self) -> &'static str {
@@ -101,6 +106,7 @@ impl Tool {
             Tool::Line => t("Line"),
             Tool::Arrow => t("Arrow"),
             Tool::Text => t("Text"),
+            Tool::Doc => t("Formatted note"),
             Tool::Note => t("Sticky note"),
             Tool::UiWindow => t("Window"),
             Tool::UiButton => t("Button"),
@@ -137,6 +143,7 @@ impl Tool {
             Tool::Line => icons::LINE_SEGMENT,
             Tool::Arrow => icons::ARROW_UP_RIGHT,
             Tool::Text => icons::TEXT_T,
+            Tool::Doc => icons::ARTICLE,
             Tool::Note => icons::NOTE_BLANK,
             Tool::UiWindow => icons::APP_WINDOW,
             Tool::UiButton => icons::CURSOR_CLICK,
@@ -159,6 +166,7 @@ impl Tool {
             Tool::Diamond => Kind::Diamond,
             Tool::Line => Kind::Line,
             Tool::Arrow => Kind::Arrow,
+            Tool::Doc => Kind::Doc,
             Tool::Note => Kind::Note,
             Tool::UiWindow => Kind::UiWindow,
             Tool::UiButton => Kind::UiButton,
@@ -686,6 +694,7 @@ fn default_size(kind: Kind) -> Vec2 {
         Kind::UiPanel => vec2(240.0, 160.0),
         Kind::Line | Kind::Arrow => vec2(120.0, 0.0),
         Kind::Text => vec2(240.0, 22.0),
+        Kind::Doc => vec2(320.0, 48.0),
         _ => vec2(140.0, 90.0),
     }
 }
@@ -734,7 +743,7 @@ impl Canvas {
     /// is on a line or on something that takes no paint.
     fn plan_pour(&self, p: Pos2) -> Option<Pour> {
         let target = self.fill_target(p);
-        if let Some(el) = target.filter(|el| el.kind == Kind::Note || el.kind.is_widget()) {
+        if let Some(el) = target.filter(|el| el.kind.is_paper() || el.kind.is_widget()) {
             return Some(Pour { whole: Some(el.id.clone()), area: None, z: 0.0 });
         }
         // What is being painted on, if not the page itself.
@@ -807,7 +816,7 @@ impl Canvas {
     fn pour(&mut self, book: &mut Book, page: &str, at: Pos2) {
         let Some(pour) = self.plan_pour(at) else { return };
         if let Some(mut el) = pour.whole.as_ref().and_then(|id| self.find(id)).cloned() {
-            let see_through = self.see_through && el.kind != Kind::Note;
+            let see_through = self.see_through && !el.kind.is_paper();
             let fill = self.fill.map(|c| fill_ink(c, see_through));
             if el.fill == fill {
                 return;
@@ -877,7 +886,7 @@ impl Canvas {
             shown.width = first.width;
             if let Some(el) = picked.iter().find(|e| fillable(e)) {
                 shown.fills_selection = true;
-                shown.can_see_through = picked.iter().any(|e| fillable(e) && e.kind != Kind::Note);
+                shown.can_see_through = picked.iter().any(|e| fillable(e) && !e.kind.is_paper());
                 shown.fill = el.fill.map(|c| fill_ink(c, false));
                 if let Some(fill) = el.fill {
                     shown.see_through = !fill.is_opaque();
@@ -901,7 +910,7 @@ impl Canvas {
         for id in &self.selection {
             let Some(mut el) = self.find(id).cloned() else { continue };
             // A note is paper: always solid.
-            let note = el.kind == Kind::Note;
+            let note = el.kind.is_paper();
             match style {
                 Style::Line(color) => el.stroke = color,
                 Style::Width(width) => el.width = width,
@@ -1263,7 +1272,7 @@ impl Canvas {
         self.commit(book, page);
         self.selection = vec![el.id.clone()];
         self.tool = Tool::Select;
-        if kind == Kind::Note {
+        if kind.is_paper() {
             self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true });
         }
     }
@@ -1505,11 +1514,20 @@ impl Canvas {
                 el.text = edit.buf;
                 book.put_element(page, &el);
             }
+        } else if el.kind == Kind::Doc {
+            el.text = edit.buf;
+            if el.text.trim().is_empty() {
+                book.delete_element(page, &el.id);
+                self.selection.retain(|id| id != &el.id);
+            } else {
+                el.h = el.h.max(doc_height(ui.painter(), &el));
+                book.put_element(page, &el);
+            }
         }
         self.commit(book, page);
     }
 
-    fn finish_drag(&mut self, book: &mut Book, page: &str, shift: bool) {
+    fn finish_drag(&mut self, painter: &Painter, book: &mut Book, page: &str, shift: bool) {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::None => {}
             Drag::Draw(points) => self.create_stroke(book, page, points),
@@ -1540,7 +1558,12 @@ impl Canvas {
                 }
             }
             Drag::Resize { handle, orig, cur } => {
-                book.put_element(page, &self.resized_in(&orig, handle, cur));
+                let mut el = self.resized_in(&orig, handle, cur);
+                if el.kind == Kind::Doc {
+                    el.w = el.w.max(80.0);
+                    el.h = el.h.max(doc_height(painter, &el));
+                }
+                book.put_element(page, &el);
                 self.commit(book, page);
             }
             Drag::Marquee { start, cur } => {
@@ -1790,7 +1813,7 @@ impl Canvas {
                 }
             }
             if resp.drag_stopped() {
-                self.finish_drag(book, page, shift);
+                self.finish_drag(&painter, book, page, shift);
             }
 
             if resp.clicked() {
@@ -1804,7 +1827,10 @@ impl Canvas {
                                     self.selection.push(id);
                                 }
                             }
-                            Some(id) => self.selection = vec![id],
+                            Some(id) => {
+                                self.press_in_doc(&painter, book, page, &id, at, view);
+                                self.selection = vec![id];
+                            }
                             None => self.selection.clear(),
                         },
                         Tool::Text => self.create_text(book, page, at),
@@ -2082,6 +2108,7 @@ impl Canvas {
                         Kind::Note => {
                             (r.shrink(8.0 * view.zoom), Align2::LEFT_TOP, Color32::from_rgb(0x2B, 0x2B, 0x2B))
                         }
+                        Kind::Doc => (r.shrink(DOC_PAD * view.zoom), Align2::LEFT_TOP, doc_inks(el, p).text),
                         Kind::UiWindow => {
                             let bar = Rect::from_min_size(r.min, vec2(r.width(), 24.0 * view.zoom));
                             (bar.shrink2(vec2(8.0 * view.zoom, 2.0)), Align2::LEFT_TOP, p.title_text)
@@ -2116,6 +2143,12 @@ impl Canvas {
                         .align(align)
                         .desired_rows(1)
                         .desired_width(area.width());
+                    let editor = if el.kind == Kind::Doc {
+                        let hint = t("Write here: # title, **bold**, - list, - [ ] to do");
+                        editor.hint_text(RichText::new(hint).font(page_font(size)))
+                    } else {
+                        editor
+                    };
                     let te = ui
                         .scope_builder(UiBuilder::new().max_rect(area), |ui| ui.add(editor))
                         .inner;
@@ -2137,6 +2170,30 @@ impl Canvas {
         }
 
         resp.hover_pos().map(|s| view.w(s))
+    }
+
+    /// Clicking a box in a formatted note ticks it, and clicking a link with
+    /// Ctrl held opens it.
+    fn press_in_doc(&mut self, painter: &Painter, book: &mut Book, page: &str, id: &str, at: Pos2, view: View) {
+        let Some(mut el) = self.find(id).filter(|el| el.kind == Kind::Doc).cloned() else { return };
+        let inks = doc_inks(&el, &crate::theme::pal_ctx(painter.ctx()));
+        let size = el.font * view.zoom;
+        let laid = markdown::lay_out(painter, &el.text, (el.rect().width() - 2.0 * DOC_PAD) * view.zoom, size, &inks);
+        let from = view.s(el.rect().min + Vec2::splat(DOC_PAD));
+        match laid.spot(view.s(at) - from) {
+            Some(markdown::Spot::Task(line)) => {
+                el.text = markdown::toggle(&el.text, line);
+                book.put_element(page, &el);
+                self.commit(book, page);
+            }
+            Some(markdown::Spot::Link(link)) if painter.ctx().input(|i| i.modifiers.command) => {
+                // Somebody else may have written it: only what a browser opens.
+                if link.starts_with("https://") || link.starts_with("http://") {
+                    painter.ctx().open_url(egui::OpenUrl::new_tab(link));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The pointer shape that says what a press here would do, or what the
@@ -2327,6 +2384,32 @@ fn paint_label(painter: &Painter, area: Rect, text: &str, size: f32, color: Colo
     painter.with_clip_rect(area.expand(2.0).intersect(painter.clip_rect())).galley(pos, galley, color);
 }
 
+/// Room between the edge of a formatted note and its text.
+pub const DOC_PAD: f32 = 12.0;
+
+/// A formatted note is only a shade away from the page, unless it was filled.
+fn doc_paper(el: &Element, p: &Palette) -> Color32 {
+    el.fill.unwrap_or_else(|| p.canvas.lerp_to_gamma(p.text, if p.dark { 0.06 } else { 0.04 }))
+}
+
+fn doc_inks(el: &Element, p: &Palette) -> markdown::Inks {
+    let text = el.fill.map_or_else(|| adapt(el.stroke, p.dark), note_ink);
+    let paper = doc_paper(el, p);
+    markdown::Inks {
+        text,
+        weak: paper.lerp_to_gamma(text, 0.6),
+        accent: p.accent,
+        code: paper.lerp_to_gamma(text, 0.09),
+    }
+}
+
+/// How high a formatted note has to be to show all of its text.
+fn doc_height(painter: &Painter, el: &Element) -> f32 {
+    let none = Color32::WHITE;
+    let inks = markdown::Inks { text: none, weak: none, accent: none, code: none };
+    markdown::lay_out(painter, &el.text, el.rect().width() - 2.0 * DOC_PAD, el.font, &inks).height + 2.0 * DOC_PAD
+}
+
 fn paint_element(
     painter: &Painter,
     view: View,
@@ -2411,6 +2494,22 @@ fn paint_element(
                 let galley =
                     painter.layout(text.to_owned(), page_font(size), text_ink, pad.width().max(10.0));
                 painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, text_ink);
+            }
+        }
+        Kind::Doc => {
+            let inks = doc_inks(el, p);
+            let pad = DOC_PAD * zoom;
+            let width = r.width() - 2.0 * pad;
+            // With its signs while it is being written, and formatted after.
+            let raw = skip_text.then(|| painter.layout(el.text.clone(), page_font(size), inks.text, width.max(10.0)));
+            let laid = (!skip_text && size >= 3.0).then(|| markdown::lay_out(painter, text, width, size, &inks));
+            let inner = raw.map_or(0.0, |raw| raw.size().y).max(laid.as_ref().map_or(0.0, |laid| laid.height));
+            // It grows with what is written, also before that is stored.
+            let paper = r.with_max_y(r.bottom().max(r.top() + inner + 2.0 * pad));
+            painter.rect_filled(paper, 8.0 * zoom, doc_paper(el, p));
+            if let Some(laid) = laid {
+                let painter = painter.with_clip_rect(paper.intersect(painter.clip_rect()));
+                laid.paint(&painter, r.min + Vec2::splat(pad), &inks);
             }
         }
         Kind::Image => match texture {
