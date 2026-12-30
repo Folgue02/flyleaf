@@ -131,7 +131,7 @@ impl Default for Settings {
             show_drafts: true,
             recent_colors: Vec::new(),
             keymap: Keymap::default(),
-            keymap_revision: 1,
+            keymap_revision: 2,
             layout: None,
             seen_layout: Layout::English,
             avatar: Vec::new(),
@@ -168,15 +168,20 @@ impl Settings {
     pub fn load() -> Self {
         let saved: Option<serde_json::Value> =
             std::fs::read(settings_path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
-        let old_keys = saved.as_ref().is_some_and(|v| v.get("keymap_revision").is_none());
+        let revision = |v: &serde_json::Value| v.get("keymap_revision").and_then(|n| n.as_u64()).unwrap_or(0);
+        let revision = saved.as_ref().map_or(u64::MAX, revision);
         // Settings from before there was a setup: not a first start.
         let older = saved.as_ref().is_some_and(|v| v.get("welcomed").is_none());
         let mut settings: Settings =
             saved.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default();
         settings.welcomed |= older;
-        if old_keys {
+        if revision < 1 {
             settings.keymap.introduce(Action::Tool(Tool::Fill));
         }
+        if revision < 2 {
+            settings.keymap.introduce(Action::Tool(Tool::Doc));
+        }
+        settings.keymap_revision = 2;
         settings.avatar = std::fs::read(avatar_path()).unwrap_or_default();
         settings
     }
