@@ -10,14 +10,17 @@ use egui::{
 use egui_phosphor::regular as icons;
 
 use crate::book::{self, Book, BookInfo};
+use crate::commands::{self, Command};
 use crate::connections::Connections;
-use crate::editor::Editor;
+use crate::editor::{Editor, EditorOut};
+use crate::finder::{self, Entry, Finder};
+use crate::fit::{Part, Show, fit};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
 use crate::picker::Picker;
 use crate::i18n::{t, tf};
 use crate::keys::LayoutWatcher;
 use crate::library::{Folder, Item, Library};
-use crate::settings::Settings;
+use crate::settings::{Settings, ThemeChoice};
 use crate::settings_dialog::{Outcome, SettingsDialog};
 use crate::theme::{self, Avatars, font, pal};
 use crate::welcome::Welcome;
@@ -65,6 +68,46 @@ pub enum Dialog {
     /// Connect Claude, or a question to take to it.
     Claude(Box<Connections>),
     Message { title: String, text: String },
+    Find(Box<Find>),
+}
+
+/// The finder for pages (or books), or the one for actions.
+pub struct Find {
+    finder: Finder<Goal>,
+    actions: bool,
+    /// The page that was open, to return to: moving through the list shows
+    /// each page behind it.
+    origin: Option<String>,
+}
+
+enum Goal {
+    Page(String),
+    Book(String),
+    Action(Command),
+}
+
+fn new_book_dialog() -> Dialog {
+    Dialog::Prompt {
+        title: t("New book").to_owned(),
+        label: t("Title").to_owned(),
+        text: t("Untitled book").to_owned(),
+        action: PromptAction::NewBook,
+        focus: true,
+    }
+}
+
+fn new_folder_dialog() -> Dialog {
+    Dialog::Prompt {
+        title: t("New folder").to_owned(),
+        label: t("Name").to_owned(),
+        text: String::new(),
+        action: PromptAction::NewFolder,
+        focus: true,
+    }
+}
+
+fn join_dialog() -> Dialog {
+    Dialog::Join { code: String::new(), password: String::new(), error: None }
 }
 
 enum ShareCmd {
@@ -127,6 +170,8 @@ impl App {
         fonts.families.insert(egui::FontFamily::Name(theme::PAGE_FONT.into()), page);
         cc.egui_ctx.set_fonts(fonts);
         settings.apply(&cc.egui_ctx);
+        // Aside, as starting Claude Code can take a moment.
+        std::thread::spawn(crate::assistants::tend_connections);
         let dialog = (!settings.welcomed).then(|| Dialog::Welcome(Box::new(Welcome::new(&settings))));
         Self {
             settings,
@@ -173,6 +218,99 @@ impl App {
         self.settings.apply(ctx);
         if let Some(Dialog::Settings(window)) = &mut self.dialog {
             window.draft.scale = self.settings.scale;
+        }
+    }
+
+    /// Ctrl P finds a page (or a book, among the books) and Ctrl Shift P an
+    /// action. The same keys close the finder again.
+    fn find_shortcuts(&mut self, ctx: &Context) {
+        // With Shift first: the other one would take it too.
+        let pressed = |shortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
+        let actions = pressed(&commands::FIND_ACTION);
+        if !actions && !pressed(&commands::FIND_PLACE) {
+            return;
+        }
+        let mut open = true;
+        match &self.dialog {
+            Some(Dialog::Find(find)) => {
+                open = find.actions != actions;
+                let origin = find.origin.clone();
+                self.dialog = None;
+                if let Some(editor) = &mut self.editor {
+                    editor.page = origin;
+                }
+            }
+            Some(_) => return,
+            None => {}
+        }
+        if open {
+            self.open_finder(ctx, actions);
+        }
+    }
+
+    fn open_finder(&mut self, ctx: &Context, actions: bool) {
+        fn goals<T>(entries: Vec<Entry<T>>, goal: impl Fn(T) -> Goal) -> Vec<Entry<Goal>> {
+            let turn = |e: Entry<T>| Entry { icon: e.icon, name: e.name, place: e.place, keys: e.keys, value: goal(e.value) };
+            entries.into_iter().map(turn).collect()
+        }
+        let (hint, entries) = match &self.editor {
+            _ if actions => {
+                let commands = self.editor.as_ref().map_or(Command::LIBRARY.to_vec(), |editor| editor.commands());
+                let entry = |c: Command| c.entry(ctx, &self.settings, self.editor.is_some());
+                (t("Find an action"), goals(commands.into_iter().map(entry).collect(), Goal::Action))
+            }
+            Some(editor) => (t("Find a page"), goals(editor.page_entries(), Goal::Page)),
+            None => {
+                let entry = |b: &BookInfo| Entry {
+                    icon: icons::NOTEBOOK,
+                    name: b.title.clone(),
+                    place: self.library.trail_name(self.library.place(&b.id)),
+                    keys: String::new(),
+                    value: Goal::Book(b.id.clone()),
+                };
+                (t("Find a book"), self.books.iter().map(entry).collect())
+            }
+        };
+        let origin = self.editor.as_ref().and_then(|editor| editor.page.clone());
+        self.dialog = Some(Dialog::Find(Box::new(Find { finder: Finder::new(hint, entries), actions, origin })));
+    }
+
+    fn run_command(&mut self, ctx: &Context, command: Command) {
+        match command {
+            Command::FindPlace => self.open_finder(ctx, false),
+            Command::LightOrDark => {
+                let dark = theme::pal_ctx(ctx).dark;
+                self.settings.theme = if dark { ThemeChoice::Light } else { ThemeChoice::Dark };
+                self.settings.save();
+                self.settings.apply(ctx);
+            }
+            Command::Settings => {
+                self.dialog = Some(Dialog::Settings(Box::new(SettingsDialog::new(&self.settings))));
+            }
+            Command::NewBook => self.dialog = Some(new_book_dialog()),
+            Command::NewFolder => self.dialog = Some(new_folder_dialog()),
+            Command::JoinBook => self.dialog = Some(join_dialog()),
+            _ => {
+                let Some(editor) = &mut self.editor else { return };
+                let mut out = EditorOut::default();
+                editor.run(ctx, command, &mut self.settings, &mut out);
+                self.finish(out, ctx);
+            }
+        }
+    }
+
+    /// Do what the editor asked for.
+    fn finish(&mut self, out: EditorOut, ctx: &Context) {
+        if out.settings_changed {
+            self.settings.save();
+        }
+        if let Some(dialog) = out.dialog {
+            self.dialog = Some(dialog);
+        } else if out.find {
+            self.open_finder(ctx, false);
+        }
+        if out.close {
+            self.close_editor();
         }
     }
 
@@ -269,43 +407,44 @@ impl App {
                 });
             },
         );
+        let mut command = None;
         Panel::top("lib-cmd").exact_size(40.0).frame(Frame::NONE).show_separator_line(false).show(
             ui,
             |ui| {
                 theme::command_band(ui);
                 ui.horizontal_centered(|ui| {
                     ui.add_space(12.0);
-                    if theme::button(ui, &format!("{} {}", icons::NOTEBOOK, t("New book"))).clicked() {
-                        self.dialog = Some(Dialog::Prompt {
-                            title: t("New book").to_owned(),
-                            label: t("Title").to_owned(),
-                            text: t("Untitled book").to_owned(),
-                            action: PromptAction::NewBook,
-                            focus: true,
-                        });
-                    }
-                    if theme::button(ui, &format!("{} {}", icons::FOLDER_PLUS, t("New folder"))).clicked() {
-                        self.dialog = Some(Dialog::Prompt {
-                            title: t("New folder").to_owned(),
-                            label: t("Name").to_owned(),
-                            text: String::new(),
-                            action: PromptAction::NewFolder,
-                            focus: true,
-                        });
-                    }
-                    if theme::button(ui, &format!("{} {}", icons::USERS, t("Join a shared book")))
-                        .on_hover_text(t("Enter an invite code somebody sent you"))
-                        .clicked()
-                    {
-                        self.dialog = Some(Dialog::Join {
-                            code: String::new(),
-                            password: String::new(),
-                            error: None,
-                        });
+                    let buttons = [
+                        (Command::NewBook, icons::NOTEBOOK, t("New book"), t("New book")),
+                        (Command::NewFolder, icons::FOLDER_PLUS, t("New folder"), t("New folder")),
+                        (
+                            Command::JoinBook,
+                            icons::USERS,
+                            t("Join a shared book"),
+                            t("Enter an invite code somebody sent you"),
+                        ),
+                    ];
+                    let label = |(_, icon, name, _): &(Command, &str, &str, &str)| format!("{icon} {name}");
+                    let width = |ui: &Ui, text: &str| theme::bar_button_width(ui, text).max(76.0);
+                    let parts = buttons.each_ref().map(|button| Part {
+                        full: width(ui, &label(button)),
+                        small: width(ui, button.1),
+                        menu: false,
+                    });
+                    let gap = ui.spacing().item_spacing.x;
+                    let show = fit(&parts, &[2, 1, 0], gap, 0.0, ui.available_width() - 12.0);
+                    for (button, show) in buttons.iter().zip(show) {
+                        let text = if show == Show::Full { label(button) } else { button.1.to_owned() };
+                        if theme::button(ui, &text).on_hover_text(button.3).clicked() {
+                            command = Some(button.0);
+                        }
                     }
                 });
             },
         );
+        if let Some(command) = command {
+            self.run_command(&ui.ctx().clone(), command);
+        }
 
         let mut action = None;
         let frame = Frame::new().fill(p.panel).inner_margin(Margin::same(16));
@@ -319,7 +458,7 @@ impl App {
 
             // Where we are. Each step can be clicked, and dropped onto.
             if !self.folder.is_empty() {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut steps = vec![(String::new(), t("Your books").to_owned())];
                     steps.extend(self.library.trail(&self.folder).into_iter().map(|f| (f.id, f.name)));
                     let last = steps.len() - 1;
@@ -609,6 +748,38 @@ impl App {
                 close = clicked.is_some() || x;
             }
 
+            Dialog::Find(find) => {
+                let outcome = find.finder.show(ctx);
+                // The chosen page shows behind the list; otherwise the page
+                // that was open does.
+                let shown = match find.finder.chosen() {
+                    Some(Goal::Page(id)) if find.finder.touched && !matches!(outcome, finder::Outcome::Cancelled) => {
+                        Some(id.clone())
+                    }
+                    _ => find.origin.clone(),
+                };
+                if let Some(editor) = &mut self.editor
+                    && editor.page != shown
+                {
+                    editor.page = shown;
+                    ctx.request_repaint();
+                }
+                close = !matches!(outcome, finder::Outcome::Open);
+                if matches!(outcome, finder::Outcome::Chosen) {
+                    match find.finder.chosen() {
+                        Some(Goal::Page(id)) => {
+                            if let Some(editor) = &mut self.editor {
+                                editor.go_to(id);
+                            }
+                        }
+                        Some(Goal::Book(id)) => self.open_book(id),
+                        Some(Goal::Action(command)) => self.run_command(ctx, *command),
+                        None => {}
+                    }
+                    ctx.request_repaint();
+                }
+            }
+
             Dialog::Share { password } => match &mut self.editor {
                 None => close = true,
                 Some(editor) => {
@@ -694,13 +865,14 @@ impl App {
                     let page = editor.page.as_ref().and_then(|id| {
                         outline.iter().flat_map(|c| &c.pages).find(|page| &page.id == id)
                     });
-                    let question = match page {
-                        Some(page) => tf(
-                            "Look at the page \"{page}\" in my Flyleaf book \"{book}\".",
-                            &[("page", &page.title), ("book", &book)],
-                        ),
-                        None => tf("Look at my Flyleaf book \"{book}\".", &[("book", &book)]),
-                    };
+                    // With the names the user has in front of them.
+                    let names = [("book", &book as &dyn std::fmt::Display)];
+                    let mut examples = vec![tf("Summarize my Flyleaf book \"{book}\".", &names)];
+                    if let Some(page) = page {
+                        let names = [names[0], ("page", &page.title)];
+                        examples.insert(0, tf("What do you think of the page \"{page}\" in my Flyleaf book \"{book}\"?", &names));
+                        examples.push(tf("What is missing on the page \"{page}\"? Leave comments on it.", &names));
+                    }
                     let ready = connections.any_connected();
                     let (clicked, x) = theme::dialog(ctx, "dlg-claude", t("Ask Claude"), 480.0, |ui| {
                         let weak = pal(ui).text_weak;
@@ -715,25 +887,16 @@ impl App {
                         connections.show(ui);
                         if ready {
                             ui.add_space(6.0);
-                            ui.label(RichText::new(t("Your question")).strong());
-                            let mut shown = question.as_str();
-                            ui.add(TextEdit::multiline(&mut shown).desired_rows(2).desired_width(f32::INFINITY));
-                            hint(ui, t("Paste this into Claude and add what you want to know. You can also ask it to leave comments on the page."));
-                        }
-                        let buttons: &[&str] = if ready { &["Copy question", "Close"] } else { &["Close"] };
-                        theme::dialog_buttons(ui, buttons)
-                    });
-                    match clicked {
-                        Some(0) if ready => {
-                            ctx.copy_text(question);
-                            if let Some(editor) = &mut self.editor {
-                                editor.notice = Some(t("The question was copied. Paste it into Claude.").to_owned());
+                            ui.label(RichText::new(t("How to use it")).strong());
+                            ui.label(t("Open Claude and ask about your books in your own words. For example:"));
+                            for example in &examples {
+                                example_line(ui, example);
                             }
-                            close = true;
+                            hint(ui, t("Claude finds the book and the page by their names. Its comments appear under Comments."));
                         }
-                        Some(_) => close = true,
-                        None => {}
-                    }
+                        theme::dialog_buttons(ui, &["Close"])
+                    });
+                    close |= clicked.is_some();
                     close |= x;
                 }
             },
@@ -766,7 +929,8 @@ impl App {
                             );
                         });
                         ui.separator();
-                        ScrollArea::vertical().max_height(300.0).auto_shrink([false, true]).show(
+                        let height = (ctx.content_rect().height() - 220.0).clamp(80.0, 300.0);
+                        ScrollArea::vertical().max_height(height).auto_shrink([false, true]).show(
                             ui,
                             |ui| {
                                 if versions.is_empty() {
@@ -779,20 +943,21 @@ impl App {
                                     // short instead of running into them.
                                     let row = vec2(ui.available_width(), 40.0);
                                     ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                                        let delete = format!("{} {}", icons::TRASH, t("Delete"));
-                                        if theme::bar_button(ui, &delete).clicked() {
+                                        // Only icons when there is little room.
+                                        let small = ui.available_width() < 460.0;
+                                        let button = |ui: &mut Ui, icon: &str, name: &str, tip: &str| {
+                                            let label = if small { icon.to_owned() } else { format!("{icon} {name}") };
+                                            theme::bar_button(ui, &label).on_hover_text(tip).clicked()
+                                        };
+                                        if button(ui, icons::TRASH, t("Delete"), t("Delete")) {
                                             cmd = Some(VersionCmd::Delete(v.id.clone()));
                                         }
-                                        let copy = format!("{} {}", icons::COPY, t("Open as copy"));
-                                        if theme::bar_button(ui, &copy)
-                                            .on_hover_text(t("Save this version as a separate book"))
-                                            .clicked()
-                                        {
+                                        let tip = t("Save this version as a separate book");
+                                        if button(ui, icons::COPY, t("Open as copy"), tip) {
                                             cmd = Some(VersionCmd::Fork(v.id.clone()));
                                         }
-                                        let restore =
-                                            format!("{} {}", icons::CLOCK_COUNTER_CLOCKWISE, t("Restore"));
-                                        if theme::bar_button(ui, &restore).clicked() {
+                                        let icon = icons::CLOCK_COUNTER_CLOCKWISE;
+                                        if button(ui, icon, t("Restore"), t("Restore")) {
                                             cmd = Some(VersionCmd::Restore(v.id.clone(), v.name.clone()));
                                         }
                                         ui.add_space(6.0);
@@ -868,6 +1033,19 @@ impl App {
             self.dialog = Some(dialog);
         }
     }
+}
+
+/// Something one could say to Claude: set off like a quotation, so that it
+/// does not look like a field to fill in.
+fn example_line(ui: &mut Ui, text: &str) {
+    let p = pal(ui);
+    let row = ui.horizontal(|ui| {
+        ui.add_space(14.0);
+        let text = RichText::new(text).italics().color(p.text_weak);
+        ui.add(egui::Label::new(text).wrap().selectable(false));
+    });
+    let rect = row.response.rect;
+    ui.painter().vline(rect.left() + 5.0, rect.y_range(), Stroke::new(2.0, p.border));
 }
 
 fn share_contents(ui: &mut Ui, editor: &Editor, password: &mut String) -> Option<ShareCmd> {
@@ -1132,18 +1310,12 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.scale_shortcuts(&ctx);
+        self.find_shortcuts(&ctx);
 
-        let mut close = false;
         if let Some(editor) = &mut self.editor {
             editor.canvas.keys_enabled = self.dialog.is_none();
             let out = editor.ui(ui, &mut self.settings);
-            if out.settings_changed {
-                self.settings.save();
-            }
-            if let Some(dialog) = out.dialog {
-                self.dialog = Some(dialog);
-            }
-            close = out.close;
+            self.finish(out, &ctx);
         } else {
             // Only here, so that it never changes a book that is open.
             match self.icon_picker.take() {
@@ -1152,9 +1324,6 @@ impl eframe::App for App {
                 None => {}
             }
             self.library_ui(ui);
-        }
-        if close {
-            self.close_editor();
         }
 
         self.show_dialog(&ctx);

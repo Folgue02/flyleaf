@@ -7,9 +7,14 @@
 //! - `flood`    the flood fill behind the paint bucket
 //! - `render`   pictures of pages, drawn without a window
 //! - `mcp`      `flyleaf mcp`: lets AI assistants read books
+//! - `handover` lets a running `flyleaf mcp` follow updates
 //! - `assistants` connecting Claude's apps, and disconnecting them
 //! - `connections` the buttons for that
 //! - `export`   pages, sections and books described in Markdown, for `mcp`
+//! - `fit`      what bars leave out when the window is small
+//! - `finder`   the box that finds pages and actions as you type
+//! - `fuzzy`    the matching behind it
+//! - `commands` the actions it offers
 //! - `app`      screen routing (library / editor) and dialogs
 //! - `i18n`     the languages of the interface
 //! - `library`  folders for the books on this computer
@@ -27,10 +32,15 @@ mod app;
 mod assistants;
 mod book;
 mod canvas;
+mod commands;
 mod connections;
 mod editor;
 mod export;
+mod finder;
+mod fit;
 mod flood;
+mod fuzzy;
+mod handover;
 mod i18n;
 mod keys;
 mod library;
@@ -51,6 +61,11 @@ fn main() -> eframe::Result {
         mcp::run();
         return Ok(());
     }
+    // Run by the uninstallers, with the program to forget if it is another.
+    if std::env::args().nth(1).as_deref() == Some("disconnect") {
+        assistants::forget_program(std::env::args().nth(2));
+        return Ok(());
+    }
     // The window and taskbar icon. Installed copies also get one from the
     // desktop entry (Linux), the executable (Windows) or the bundle (macOS).
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../packaging/icons/flyleaf-256.png"))
@@ -60,7 +75,7 @@ fn main() -> eframe::Result {
             .with_title("Flyleaf")
             .with_app_id("flyleaf")
             .with_inner_size([1200.0, 780.0])
-            .with_min_inner_size([900.0, 480.0])
+            .with_min_inner_size([420.0, 360.0])
             .with_icon(icon),
         ..Default::default()
     };

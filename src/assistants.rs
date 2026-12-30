@@ -7,65 +7,112 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Map, Value, json};
 
+use crate::handover;
 use crate::i18n::t;
 
 /// The name of our entry in the assistant's list of connected tools.
 const ENTRY: &str = "flyleaf";
 
-#[derive(Clone, Copy, PartialEq)]
+/// Held while connections are looked at and changed, which happens aside.
+static CHANGING: Mutex<()> = Mutex::new(());
+
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Status {
     /// The app was not found on this computer.
     NotInstalled,
     Disconnected,
+    /// Set up, but Claude has not started Flyleaf since: it has to be reopened.
+    Waiting,
     Connected,
-    /// Connected, but to a copy of Flyleaf somewhere else (moved or updated).
+    /// Connected to another copy of Flyleaf.
     Stale,
 }
 
-fn claude_dir() -> Option<PathBuf> {
+/// Where Claude Desktop keeps its settings. On Windows there can be two
+/// places: the version from the Microsoft Store format has a folder of its
+/// own, and does not read the usual one once a file exists there.
+fn claude_dirs() -> Vec<PathBuf> {
     // ~/.config/Claude, ~/Library/Application Support/Claude, %APPDATA%\Claude
-    directories::BaseDirs::new().map(|dirs| dirs.config_dir().join("Claude"))
+    let Some(dirs) = directories::BaseDirs::new() else { return Vec::new() };
+    let mut found = vec![dirs.config_dir().join("Claude")];
+    found.extend(store_packages(&dirs).into_iter().map(|package| package.join("LocalCache/Roaming/Claude")));
+    found
 }
 
-fn config_path() -> Option<PathBuf> {
-    claude_dir().map(|dir| dir.join("claude_desktop_config.json"))
+fn store_packages(dirs: &directories::BaseDirs) -> Vec<PathBuf> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let Ok(packages) = std::fs::read_dir(dirs.data_local_dir().join("Packages")) else { return Vec::new() };
+    let is_claude = |name: &std::ffi::OsStr| name.to_string_lossy().starts_with("Claude_");
+    packages.flatten().filter(|entry| is_claude(&entry.file_name())).map(|entry| entry.path()).collect()
+}
+
+fn claude_desktop_installed() -> bool {
+    let Some(dirs) = directories::BaseDirs::new() else { return false };
+    if cfg!(windows) {
+        // The older installer keeps every version in a folder "app-1.2.3".
+        let own = std::fs::read_dir(dirs.data_local_dir().join("AnthropicClaude"));
+        let own = own.is_ok_and(|mut files| {
+            files.any(|file| file.is_ok_and(|file| file.file_name().to_string_lossy().starts_with("app-")))
+        });
+        own || !store_packages(&dirs).is_empty()
+    } else if cfg!(target_os = "macos") {
+        let places = [PathBuf::from("/Applications"), dirs.home_dir().join("Applications")];
+        places.iter().any(|place| place.join("Claude.app").is_dir())
+    } else {
+        // Packages differ, but all of them leave this folder once opened.
+        Path::new("/usr/bin/claude-desktop").exists() || dirs.config_dir().join("Claude").is_dir()
+    }
 }
 
 fn this_program() -> Result<String> {
     let exe = std::env::current_exe().context(t("could not find where Flyleaf is installed"))?;
-    Ok(exe.to_string_lossy().into_owned())
+    let exe = exe.to_string_lossy().into_owned();
+    // What Linux adds once an update has replaced the file of a program that
+    // is still open.
+    Ok(exe.strip_suffix(" (deleted)").map(str::to_owned).unwrap_or(exe))
 }
 
 /// The settings file as a JSON object; empty when the file does not exist.
 /// Fails rather than guessing when the file is not valid, so a broken file is
 /// never overwritten.
-fn read() -> Result<Map<String, Value>> {
-    let path = config_path().ok_or_else(|| anyhow!(t("no settings folder on this computer")))?;
-    let text = match std::fs::read_to_string(&path) {
+fn read(dir: &Path) -> Result<Map<String, Value>> {
+    let text = match std::fs::read_to_string(dir.join("claude_desktop_config.json")) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
         Err(e) => return Err(e).context(t("could not read Claude's settings file")),
     };
+    // Some Windows editors put this mark in front.
+    let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
-    match serde_json::from_str(&text) {
+    match serde_json::from_str(text) {
         Ok(Value::Object(map)) => Ok(map),
         _ => bail!(t("Claude's settings file is not in the expected format, so it was left untouched")),
     }
 }
 
-fn write(map: Map<String, Value>) -> Result<()> {
-    let path = config_path().ok_or_else(|| anyhow!(t("no settings folder on this computer")))?;
+fn write(dir: &Path, map: Map<String, Value>) -> Result<()> {
     let text = serde_json::to_string_pretty(&Value::Object(map))?;
-    let tmp = path.with_extension("json.flyleaf-tmp");
-    std::fs::write(&tmp, text + "\n").context(t("could not write Claude's settings file"))?;
-    std::fs::rename(&tmp, &path).context(t("could not write Claude's settings file"))?;
-    Ok(())
+    let save = || -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("claude_desktop_config.json.flyleaf-tmp");
+        std::fs::write(&tmp, text + "\n")?;
+        std::fs::rename(&tmp, dir.join("claude_desktop_config.json"))
+    };
+    save().context(t("could not write Claude's settings file"))
+}
+
+/// The program that our entry in these settings starts, if there is one.
+fn program_in(settings: &Map<String, Value>) -> Option<String> {
+    Some(settings.get("mcpServers")?.get(ENTRY)?.get("command")?.as_str()?.to_owned())
 }
 
 /// The Claude apps Flyleaf can be connected to.
@@ -82,82 +129,232 @@ impl App {
 
     pub fn name(self) -> &'static str {
         match self {
-            App::Desktop => "Claude Desktop",
+            App::Desktop => "Claude",
             App::Code => "Claude Code",
         }
     }
 
-    pub fn status(self) -> Status {
-        let map = match self {
-            App::Desktop if !claude_dir().is_some_and(|dir| dir.is_dir()) => return Status::NotInstalled,
-            App::Desktop => read().unwrap_or_default(),
-            App::Code if claude_code().is_none() => return Status::NotInstalled,
-            App::Code => claude_code_settings(),
-        };
-        let command = map
-            .get("mcpServers")
-            .and_then(|servers| servers.get(ENTRY))
-            .and_then(|entry| entry.get("command"))
-            .and_then(Value::as_str);
-        match (command, this_program()) {
-            (None, _) => Status::Disconnected,
-            (Some(command), Ok(exe)) if command == exe => Status::Connected,
-            (Some(_), _) => Status::Stale,
+    fn installed(self) -> bool {
+        match self {
+            App::Desktop => claude_desktop_installed(),
+            App::Code => claude_code().is_some(),
         }
     }
 
-    /// Add Flyleaf's entry, or point it at this copy of Flyleaf.
+    /// The programs that our entries start: one for each settings file.
+    fn programs(self) -> Vec<Option<String>> {
+        match self {
+            App::Desktop => {
+                claude_dirs().iter().map(|dir| read(dir).ok().and_then(|settings| program_in(&settings))).collect()
+            }
+            App::Code => vec![program_in(&claude_code_settings())],
+        }
+    }
+
+    /// What can be told at a glance. See [`Self::tend`] for the rest.
+    pub fn status(self) -> Status {
+        if !self.installed() {
+            return Status::NotInstalled;
+        }
+        let programs = self.programs();
+        if programs.iter().all(Option::is_none) {
+            return Status::Disconnected;
+        }
+        let ours = this_program().ok();
+        if ours.is_none() || programs.iter().any(|program| *program != ours) {
+            return Status::Stale;
+        }
+        self.started_since()
+    }
+
+    /// Whether what `status` was waiting for has happened. Quick enough to ask
+    /// again and again.
+    pub fn has_moved_on(self, status: Status) -> bool {
+        match status {
+            Status::NotInstalled => self.installed(),
+            Status::Waiting => self.started_since() == Status::Connected,
+            _ => false,
+        }
+    }
+
+    /// Whether Claude has started Flyleaf since it was connected.
+    fn started_since(self) -> Status {
+        // New sessions of Claude Code start it by themselves.
+        if self == App::Code {
+            return Status::Connected;
+        }
+        let when = |file: PathBuf| std::fs::metadata(file).and_then(|data| data.modified()).ok();
+        match (when(self.note("started")), when(self.note("connected"))) {
+            (None, _) => Status::Waiting,
+            (Some(started), Some(connected)) if started < connected => Status::Waiting,
+            _ => Status::Connected,
+        }
+    }
+
+    /// An empty file whose time says when something last happened.
+    fn note(self, what: &str) -> PathBuf {
+        let app = if self == App::Desktop { "desktop" } else { "code" };
+        crate::settings::books_dir().with_file_name(format!("claude-{app}-{what}"))
+    }
+
+    /// Look at the connection and put it right if it can be: when it starts a
+    /// copy of Flyleaf that is gone, broken or older than this one. Apps that
+    /// were never connected are left alone. Can take a few seconds.
+    pub fn tend(self) -> Status {
+        let status = self.status();
+        if status != Status::Stale {
+            return status;
+        }
+        // Not done by a copy that is being worked on, nor by one that macOS
+        // runs from a temporary place until it is moved to Applications.
+        let settled = !cfg!(debug_assertions) && this_program().is_ok_and(|exe| !exe.contains("/AppTranslocation/"));
+        let ours = this_program().ok();
+        let mut programs = self.programs();
+        programs.sort();
+        programs.dedup();
+        // Another copy that is at least as new does just as well. Every
+        // settings file has to have one, though.
+        let good = programs.iter().all(|program| {
+            program.as_ref().is_some_and(|program| Some(program) == ours.as_ref() || !outdated(program))
+        });
+        if good {
+            return self.started_since();
+        }
+        if settled {
+            match self.connect() {
+                Ok(()) => return self.status(),
+                Err(e) => eprintln!("The connection to {} could not be repaired: {e:#}", self.name()),
+            }
+        }
+        Status::Stale
+    }
+
+    /// Add Flyleaf's entry, or replace it so that it starts this copy.
     pub fn connect(self) -> Result<()> {
+        let _changing = CHANGING.lock();
         let exe = this_program()?;
         match self {
             App::Desktop => {
-                let mut map = read()?;
-                let servers = map.entry("mcpServers").or_insert_with(|| json!({}));
-                let Value::Object(servers) = servers else {
-                    bail!(t("Claude's settings file is not in the expected format, so it was left untouched"));
-                };
-                servers.insert(ENTRY.to_owned(), json!({ "command": exe, "args": ["mcp"] }));
-                write(map)
+                // All of them are read before any is changed.
+                let mut files = Vec::new();
+                for dir in claude_dirs() {
+                    let mut map = read(&dir)?;
+                    let servers = map.entry("mcpServers").or_insert_with(|| json!({}));
+                    let Value::Object(servers) = servers else {
+                        bail!(t("Claude's settings file is not in the expected format, so it was left untouched"));
+                    };
+                    servers.insert(ENTRY.to_owned(), json!({ "command": exe, "args": ["mcp"] }));
+                    files.push((dir, map));
+                }
+                if files.is_empty() {
+                    bail!(t("no settings folder on this computer"));
+                }
+                for (dir, map) in files {
+                    write(&dir, map)?;
+                }
             }
             App::Code => {
+                let add = |program: &str| {
+                    run_claude_code(&["mcp", "add", "--scope", "user", ENTRY, "--", program, "mcp"], None)
+                };
                 // It refuses to replace an entry that is already there.
-                if self.status() != Status::Disconnected {
-                    self.disconnect()?;
-                }
-                run_claude_code(&["mcp", "add", "--scope", "user", ENTRY, "--", &exe, "mcp"], None)
+                let before = program_in(&claude_code_settings());
+                remove_from_claude_code()?;
+                add(&exe).inspect_err(|_| {
+                    // Better the old connection than none.
+                    if let Some(before) = &before {
+                        let _ = add(before);
+                    }
+                })?;
             }
         }
+        let _ = std::fs::write(self.note("connected"), "");
+        Ok(())
     }
 
     /// Remove Flyleaf's entry; everything else is kept.
     pub fn disconnect(self) -> Result<()> {
-        match self {
-            App::Desktop => {
-                let mut map = read()?;
-                if let Some(Value::Object(servers)) = map.get_mut("mcpServers") {
-                    servers.remove(ENTRY);
+        let _changing = CHANGING.lock();
+        if self == App::Code {
+            return remove_from_claude_code();
+        }
+        for dir in claude_dirs() {
+            let mut map = read(&dir)?;
+            if let Some(Value::Object(servers)) = map.get_mut("mcpServers") {
+                if servers.remove(ENTRY).is_some() {
+                    write(&dir, map)?;
                 }
-                write(map)
-            }
-            App::Code => {
-                let settings = claude_code_settings();
-                let listed = |place: &Value| place.get("mcpServers").is_some_and(|s| s.get(ENTRY).is_some());
-                // The command that earlier versions gave out to paste only
-                // connected the folder it was used in.
-                if let Some(Value::Object(projects)) = settings.get("projects") {
-                    for (folder, _) in projects.iter().filter(|(_, project)| listed(project)) {
-                        let folder = Path::new(folder);
-                        if folder.is_dir() {
-                            run_claude_code(&["mcp", "remove", "--scope", "local", ENTRY], Some(folder))?;
-                        }
-                    }
-                }
-                if settings.get("mcpServers").is_some_and(|s| s.get(ENTRY).is_some()) {
-                    run_claude_code(&["mcp", "remove", "--scope", "user", ENTRY], None)?;
-                }
-                Ok(())
             }
         }
+        Ok(())
+    }
+}
+
+fn remove_from_claude_code() -> Result<()> {
+    let settings = claude_code_settings();
+    let listed = |place: &Value| place.get("mcpServers").is_some_and(|s| s.get(ENTRY).is_some());
+    // The command that earlier versions gave out to paste only connected the
+    // folder it was used in.
+    if let Some(Value::Object(projects)) = settings.get("projects") {
+        for (folder, _) in projects.iter().filter(|(_, project)| listed(project)) {
+            let folder = Path::new(folder);
+            if folder.is_dir() {
+                run_claude_code(&["mcp", "remove", "--scope", "local", ENTRY], Some(folder))?;
+            }
+        }
+    }
+    if settings.get("mcpServers").is_some_and(|s| s.get(ENTRY).is_some()) {
+        run_claude_code(&["mcp", "remove", "--scope", "user", ENTRY], None)?;
+    }
+    Ok(())
+}
+
+/// Whether this copy of Flyleaf is older than the one running, or gone, or
+/// does not work.
+fn outdated(program: &str) -> bool {
+    let program = Path::new(program);
+    // A drive that cannot be read just now says nothing about it.
+    if program.is_absolute() && matches!(program.try_exists(), Ok(false)) {
+        return true;
+    }
+    match handover::version_of(program) {
+        Some(version) => numbers(&version) < numbers(env!("CARGO_PKG_VERSION")),
+        None => true,
+    }
+}
+
+/// "0.10.2" as numbers, to compare them.
+fn numbers(version: &str) -> Vec<u32> {
+    version.split(['.', '-', '+']).map_while(|part| part.parse().ok()).collect()
+}
+
+/// Put connections right when the app starts.
+pub fn tend_connections() {
+    for app in App::ALL {
+        app.tend();
+    }
+}
+
+/// Flyleaf is being uninstalled: leave nothing behind in Claude's settings
+/// that starts `program`.
+pub fn forget_program(program: Option<String>) {
+    let Some(program) = program.or_else(|| this_program().ok()) else { return };
+    for app in App::ALL {
+        if app.programs().contains(&Some(program.clone())) {
+            if let Err(e) = app.disconnect() {
+                eprintln!("{} is still connected to Flyleaf: {e:#}", app.name());
+            }
+        }
+    }
+}
+
+/// Claude has just started this program as its helper; `client` is the name it
+/// gave.
+pub fn started_by(client: &str) {
+    let client = client.to_ascii_lowercase();
+    if client.contains("claude") || client.contains("local-agent") {
+        let app = if client.contains("code") { App::Code } else { App::Desktop };
+        let _ = std::fs::write(app.note("started"), "");
     }
 }
 
@@ -175,6 +372,8 @@ fn claude_code() -> Option<PathBuf> {
         }
     }
     folders.extend(["/usr/local/bin", "/opt/homebrew/bin"].map(PathBuf::from));
+    // On Windows, "claude.exe" in here is Claude Desktop.
+    folders.retain(|dir| !dir.ends_with("Microsoft/WindowsApps"));
     folders.iter().flat_map(|dir| names.iter().map(move |name| dir.join(name))).find(|file| file.is_file())
 }
 

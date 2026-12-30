@@ -568,6 +568,15 @@ pub fn button_ex(ui: &mut Ui, text: &str, selected: bool, min_size: Vec2) -> Res
     push_button(ui, text, selected, min_size, None)
 }
 
+/// The width of a [`bar_button`] with this text.
+pub fn bar_button_width(ui: &Ui, text: &str) -> f32 {
+    text_width(ui, text, 13.0) + 20.0
+}
+
+pub fn text_width(ui: &Ui, text: &str, size: f32) -> f32 {
+    ui.painter().layout_no_wrap(text.to_owned(), font(size), Color32::WHITE).size().x
+}
+
 /// `fill` gives a coloured button: its fill and the colour of its text.
 fn push_button(
     ui: &mut Ui,
@@ -690,13 +699,18 @@ fn paint_sample(painter: &Painter, rect: Rect, color: Option<Color32>, p: &Palet
     painter.rect_stroke(rect, 2, Stroke::new(1.0, p.border), StrokeKind::Inside);
 }
 
-/// Toolbar button that opens a palette: icon, name, the current colour and a
+/// The width of a [`color_button`] with this label.
+pub fn color_button_width(ui: &Ui, label: &str) -> f32 {
+    text_width(ui, label, 13.0) + 54.0
+}
+
+/// Toolbar button that opens a palette: its label, the current colour and a
 /// small arrow.
-pub fn color_button(ui: &mut Ui, icon: &str, name: &str, color: Option<Color32>, open: bool) -> Response {
+pub fn color_button(ui: &mut Ui, label: &str, color: Option<Color32>, open: bool) -> Response {
     let p = pal(ui);
     let enabled = ui.is_enabled();
     let ink = if enabled { p.text } else { p.text_weak };
-    let label = ui.painter().layout_no_wrap(format!("{icon} {name}"), font(13.0), ink);
+    let label = ui.painter().layout_no_wrap(label.to_owned(), font(13.0), ink);
     let size = vec2(label.size().x + 54.0, 24.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     if ui.is_rect_visible(rect) {
@@ -962,6 +976,8 @@ fn any_dialog<R>(
     add_contents: impl FnOnce(&mut Ui) -> R,
 ) -> (R, bool) {
     let p = pal_ctx(ctx);
+    // Never wider than the window.
+    let width = width.min(ctx.content_rect().width() - 24.0).max(200.0);
     let frame = Frame::new()
         .fill(p.window)
         .stroke(Stroke::new(1.0, p.border))

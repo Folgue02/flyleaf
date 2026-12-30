@@ -62,6 +62,8 @@ pub struct Settings {
     pub language: Option<Language>,
     pub show_grid: bool,
     pub chat_open: bool,
+    /// The outline beside the page.
+    pub show_outline: bool,
     pub show_minimap: bool,
     /// The widget palette beside the page.
     pub show_widgets: bool,
@@ -116,6 +118,7 @@ impl Default for Settings {
             language: None,
             show_grid: false,
             chat_open: true,
+            show_outline: true,
             show_minimap: true,
             show_widgets: true,
             message_sound: true,

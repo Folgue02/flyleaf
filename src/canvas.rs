@@ -906,6 +906,11 @@ impl Canvas {
         }
     }
 
+    pub fn select_all(&mut self) {
+        self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
+        self.tool = Tool::Select;
+    }
+
     pub fn delete_selection(&mut self, book: &mut Book, page: &str) {
         if self.selection.is_empty() {
             return;
@@ -1037,7 +1042,7 @@ impl Canvas {
         self.commit(book, page);
     }
 
-    fn duplicate_selection(&mut self, book: &mut Book, page: &str) {
+    pub fn duplicate_selection(&mut self, book: &mut Book, page: &str) {
         let ids = self.with_contents(&self.selection);
         let renamed: HashMap<String, String> =
             ids.iter().map(|id| (id.clone(), new_id())).collect();
@@ -1479,8 +1484,7 @@ impl Canvas {
             self.duplicate_selection(book, page);
         }
         if all {
-            self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
-            self.tool = Tool::Select;
+            self.select_all();
         }
         if esc {
             self.selection.clear();
@@ -2492,8 +2496,9 @@ impl Canvas {
     /// Overview of the whole page in the corner. Click or drag in it to move
     /// the view.
     fn minimap(&mut self, ui: &mut Ui, canvas: Rect, view: View, p: &Palette) {
-        let size = vec2(180.0, 120.0);
-        if canvas.width() < size.x * 2.0 || canvas.height() < size.y * 2.0 {
+        let width = (canvas.width() * 0.24).clamp(110.0, 180.0);
+        let size = vec2(width, width / 1.5);
+        if canvas.width() < 360.0 || canvas.height() < size.y * 2.0 {
             return;
         }
         let frame = Rect::from_min_size(canvas.right_bottom() - size - vec2(12.0, 12.0), size);

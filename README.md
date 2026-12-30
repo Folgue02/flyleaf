@@ -9,9 +9,9 @@ the other, with no account.
 Download it from [Releases](https://github.com/Folgue02/flyleaf/releases).
 
 - **Windows:** run `Flyleaf-<version>-setup.exe`.
-- **macOS:** open `Flyleaf-<version>.dmg` and drag Flyleaf to Applications. The
-  app is not notarized, so allow it the first time in System Settings >
-  Privacy & Security.
+- **macOS:** not every release has a macOS version. If there is one, open
+  `Flyleaf-<version>.dmg` and drag Flyleaf to Applications. The app is not
+  notarized, so allow it the first time in System Settings > Privacy & Security.
 - **Linux:** unpack `flyleaf-<version>-linux-x86_64.tar.gz` and run
   `./install.sh`. Use `./install.sh --uninstall` to remove it.
 
@@ -37,9 +37,17 @@ packaging/release.sh 1.2.0
 ```
 
 It sets the version, builds the Linux and Windows files on this computer, asks
-before publishing, and then uploads them with `gh`. GitHub builds only the macOS
-version and adds it to the release about 15 minutes later. The first lines of
-the script list what it needs. `packaging/release.sh --build-only` just builds.
+before publishing, and then tags the version and uploads the files with `gh`. The
+first lines of the script list what it needs. `packaging/release.sh --build-only`
+just builds.
+
+The macOS version has to be built on a Mac, and can be added to the release
+afterwards:
+
+```sh
+packaging/macos/build-dmg.sh --universal
+gh release upload v1.2.0 packaging/macos/out/Flyleaf-1.2.0.dmg
+```
 
 ## License
 
