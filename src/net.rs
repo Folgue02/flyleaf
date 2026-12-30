@@ -108,6 +108,8 @@ pub struct Peer {
     pub x: f32,
     pub y: f32,
     pub visible: bool,
+    /// The page and place their cursor was last seen at.
+    pub seen: Option<(String, f32, f32)>,
     /// Small PNG profile picture; empty when the peer has none.
     pub avatar: Vec<u8>,
     pub draft_page: String,
@@ -123,6 +125,7 @@ impl Peer {
             x: 0.0,
             y: 0.0,
             visible: false,
+            seen: None,
             avatar: Vec::new(),
             draft_page: String::new(),
             draft: Vec::new(),
@@ -265,6 +268,10 @@ impl Session {
                         entry.x = *x;
                         entry.y = *y;
                         entry.visible = *visible;
+                        // Without a visible cursor, x and y mean nothing.
+                        if *visible {
+                            entry.seen = Some((page.clone(), *x, *y));
+                        }
                     }
                 }
                 NetEvent::Msg(Msg::Profile { peer, name, color, avatar }) => {

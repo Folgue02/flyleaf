@@ -82,6 +82,7 @@ pub struct Find {
 
 enum Goal {
     Page(String),
+    Person(u64),
     Book(String),
     Action(Command),
 }
@@ -259,7 +260,13 @@ impl App {
                 let entry = |c: Command| c.entry(ctx, &self.settings, self.editor.is_some());
                 (t("Find an action"), goals(commands.into_iter().map(entry).collect(), Goal::Action))
             }
-            Some(editor) => (t("Find a page"), goals(editor.page_entries(), Goal::Page)),
+            Some(editor) => {
+                let mut entries = goals(editor.page_entries(), Goal::Page);
+                let people = goals(editor.people_entries(), Goal::Person);
+                let hint = if people.is_empty() { t("Find a page") } else { t("Find a page or a person") };
+                entries.extend(people);
+                (hint, entries)
+            }
             None => {
                 let entry = |b: &BookInfo| Entry {
                     icon: icons::NOTEBOOK,
@@ -770,6 +777,11 @@ impl App {
                         Some(Goal::Page(id)) => {
                             if let Some(editor) = &mut self.editor {
                                 editor.go_to(id);
+                            }
+                        }
+                        Some(Goal::Person(id)) => {
+                            if let Some(editor) = &mut self.editor {
+                                editor.go_to_person(*id);
                             }
                         }
                         Some(Goal::Book(id)) => self.open_book(id),

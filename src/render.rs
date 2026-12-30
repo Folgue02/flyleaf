@@ -90,6 +90,92 @@ fn text_block(out: &mut String, area: Rect, text: &str, size: f32, color: &str, 
     }
 }
 
+/// Formatted text, from its Markdown.
+fn formatted(out: &mut String, area: Rect, text: &str, size: f32, color: &str) {
+    use crate::markdown::{Kind, gap, parse, scale};
+    let mut y = area.top();
+    for line in parse(text) {
+        y += gap(&line.kind) * size;
+        let big = size * scale(&line.kind);
+        let row = big * 1.3;
+        let mut x = area.left() + line.depth as f32 * size * 1.3;
+        match &line.kind {
+            Kind::Blank => {
+                y += size * 0.6;
+                continue;
+            }
+            Kind::Rule => {
+                let at = y + size * 0.5;
+                let _ = writeln!(out, r#"<line x1="{}" y1="{at}" x2="{}" y2="{at}" stroke="{BORDER}"/>"#, area.left(), area.right());
+                y += size;
+                continue;
+            }
+            Kind::Bullet => {
+                let _ = writeln!(out, r#"<circle cx="{}" cy="{}" r="{}" fill="{color}"/>"#, x + size * 0.55, y + row * 0.55, size * 0.13);
+                x += size * 1.1;
+            }
+            Kind::Task(done) => {
+                let (left, top, side) = (x + size * 0.15, y + (row - size * 0.9) / 2.0, size * 0.9);
+                let _ = writeln!(out, r#"<rect x="{left}" y="{top}" width="{side}" height="{side}" rx="3" fill="none" stroke="{WEAK}"/>"#);
+                if *done {
+                    let at = |a: f32, b: f32| format!("{:.1},{:.1}", left + a * side, top + b * side);
+                    let _ = writeln!(out, r#"<polyline points="{} {} {}" fill="none" stroke="{ACCENT}" stroke-width="1.8"/>"#, at(0.23, 0.52), at(0.43, 0.73), at(0.79, 0.28));
+                }
+                x += size * 1.45;
+            }
+            Kind::Number(number) => {
+                text_block(out, Rect::from_min_size(pos2(x, y), vec2(60.0, row)), number, size, WEAK, Across::Left, Down::Top);
+                x += size * 1.3;
+            }
+            Kind::Quote => {
+                let _ = writeln!(out, r#"<line x1="{0}" y1="{y}" x2="{0}" y2="{1}" stroke="{BORDER}" stroke-width="3"/>"#, x + size * 0.25, y + row);
+                x += size * 0.9;
+            }
+            Kind::Code => x += size * 0.5,
+            Kind::Paragraph | Kind::Heading(_) => {}
+        }
+        let heading = matches!(line.kind, Kind::Heading(_));
+        // Words, each with the look of the piece it comes from.
+        let words = line.spans.iter().flat_map(|span| span.text.split_inclusive(' ').map(move |word| (span, word)));
+        let per_line = (((area.right() - x) / (big * 0.48)).floor() as usize).max(4);
+        let mut rows = vec![String::new()];
+        let mut used = 0;
+        for (span, word) in words {
+            let length = word.trim_end().chars().count();
+            if used > 0 && used + length > per_line {
+                rows.push(String::new());
+                used = 0;
+            }
+            used += word.chars().count();
+            let mut look = String::new();
+            if span.bold || heading {
+                // The page's typeface has no bold of its own.
+                let _ = write!(look, r#" stroke="{color}" stroke-width="{:.2}""#, big * 0.045);
+            }
+            if span.italic {
+                look.push_str(r#" font-style="italic""#);
+            }
+            if span.strike {
+                look.push_str(r#" text-decoration="line-through""#);
+            }
+            if span.code {
+                look.push_str(r#" font-family="Hack, Patrick Hand" font-size="0.85em""#);
+            }
+            if span.link.is_some() {
+                let _ = write!(look, r#" fill="{ACCENT}" text-decoration="underline""#);
+            }
+            if let Some(row) = rows.last_mut() {
+                let _ = write!(row, "<tspan{look}>{}</tspan>", esc(word));
+            }
+        }
+        for content in rows {
+            let glyphs = big * crate::theme::PAGE_FONT_SCALE;
+            let _ = writeln!(out, r#"<text x="{x:.1}" y="{:.1}" font-size="{glyphs:.1}" fill="{color}" xml:space="preserve">{content}</text>"#, y + big);
+            y += row;
+        }
+    }
+}
+
 /// The kind of a picture file, if it is one that browsers, SVG and AI
 /// assistants can show.
 pub fn mime(bytes: &[u8]) -> Option<&'static str> {
@@ -220,6 +306,12 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             let _ = writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{paper}" stroke="#D9C96A" stroke-width="1"/>"##);
             let text_ink = hex(el.fill.map_or(Color32::from_rgb(0x2B, 0x2B, 0x2B), crate::canvas::note_ink));
             text_block(out, r.shrink(8.0), text, el.font, &text_ink, Across::Left, Down::Top);
+        }
+        Kind::Doc => {
+            let paper = el.fill.map(hex).unwrap_or_else(|| "#F6F6F6".to_owned());
+            let _ = writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{paper}"/>"#);
+            let text_ink = el.fill.map_or(ink, |fill| hex(crate::canvas::note_ink(fill)));
+            formatted(out, r.shrink(crate::canvas::DOC_PAD), text, el.font, &text_ink);
         }
         Kind::Image => {
             let data = book.blob(&el.blob).and_then(showable);
@@ -374,6 +466,7 @@ fn fonts() -> &'static (Arc<usvg::fontdb::Database>, String) {
             .and_then(|face| face.families.first().map(|f| f.0.clone()))
             .unwrap_or_else(|| "sans-serif".to_owned());
         db.load_font_data(epaint_default_fonts::UBUNTU_LIGHT.to_vec());
+        db.load_font_data(epaint_default_fonts::HACK_REGULAR.to_vec());
         db.load_system_fonts();
         db.set_sans_serif_family(family.clone());
         (Arc::new(db), family)

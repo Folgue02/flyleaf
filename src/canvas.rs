@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 use egui::{
     CornerRadius,
-    Align2, Color32, CursorIcon, Id, Key, Painter, PointerButton, Pos2, Rect, Sense, Shape,
+    Align2, Color32, CursorIcon, Id, Key, Painter, PointerButton, Pos2, Rect, RichText, Sense, Shape,
     Stroke, StrokeKind, TextEdit, TextureHandle, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 
@@ -13,8 +13,9 @@ use egui_phosphor::regular as icons;
 
 use crate::book::{Book, Element, Kind, new_id};
 use crate::flood::{self, Barrier};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::keys::{Action, Keymap, Layout};
+use crate::markdown;
 use crate::theme::{self, Palette, font, page_font, pal};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +32,8 @@ pub enum Tool {
     Line,
     Arrow,
     Text,
+    /// A note with formatting.
+    Doc,
     Note,
     UiWindow,
     UiButton,
@@ -47,13 +50,14 @@ pub enum Tool {
 
 impl Tool {
     pub const BASIC: [Tool; 5] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser, Tool::Fill];
-    pub const SHAPES: [Tool; 7] = [
+    pub const SHAPES: [Tool; 8] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Diamond,
         Tool::Line,
         Tool::Arrow,
         Tool::Text,
+        Tool::Doc,
         Tool::Note,
     ];
     /// Interface widgets, offered from the Widgets menu.
@@ -73,7 +77,7 @@ impl Tool {
 
     /// The tools that sit directly on the toolbar, in the order they get their
     /// default keys.
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 13] = [
         Tool::Select,
         Tool::Pan,
         Tool::Pen,
@@ -86,6 +90,7 @@ impl Tool {
         Tool::Text,
         Tool::Note,
         Tool::Fill,
+        Tool::Doc,
     ];
 
     pub fn name(self) -> &'static str {
@@ -101,6 +106,7 @@ impl Tool {
             Tool::Line => t("Line"),
             Tool::Arrow => t("Arrow"),
             Tool::Text => t("Text"),
+            Tool::Doc => t("Formatted note"),
             Tool::Note => t("Sticky note"),
             Tool::UiWindow => t("Window"),
             Tool::UiButton => t("Button"),
@@ -137,6 +143,7 @@ impl Tool {
             Tool::Line => icons::LINE_SEGMENT,
             Tool::Arrow => icons::ARROW_UP_RIGHT,
             Tool::Text => icons::TEXT_T,
+            Tool::Doc => icons::ARTICLE,
             Tool::Note => icons::NOTE_BLANK,
             Tool::UiWindow => icons::APP_WINDOW,
             Tool::UiButton => icons::CURSOR_CLICK,
@@ -159,6 +166,7 @@ impl Tool {
             Tool::Diamond => Kind::Diamond,
             Tool::Line => Kind::Line,
             Tool::Arrow => Kind::Arrow,
+            Tool::Doc => Kind::Doc,
             Tool::Note => Kind::Note,
             Tool::UiWindow => Kind::UiWindow,
             Tool::UiButton => Kind::UiButton,
@@ -224,6 +232,10 @@ pub struct RemoteCursor {
 enum MenuAction {
     Front,
     Back,
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
     Duplicate,
     Delete,
     EditText,
@@ -300,8 +312,13 @@ pub struct Canvas {
     pub layout: Layout,
     /// Cleared while a dialog is open so shortcuts do not reach the page.
     pub keys_enabled: bool,
-    /// Why the last paste did not work, for the editor to show.
+    /// Why the last copy or paste did not work, for the editor to show.
     pub paste_error: Option<String>,
+    /// Where "Paste" was chosen from the menu, and in which frame: the
+    /// clipboard's contents arrive in the next one, if it has any.
+    paste_at: Option<(Pos2, u64)>,
+    /// Where the menu was opened.
+    menu_at: Option<Pos2>,
     drag: Drag,
     editing: Option<Editing>,
     elements: Vec<Element>,
@@ -333,6 +350,8 @@ impl Default for Canvas {
             layout: Layout::English,
             keys_enabled: true,
             paste_error: None,
+            paste_at: None,
+            menu_at: None,
             drag: Drag::None,
             editing: None,
             elements: Vec::new(),
@@ -675,6 +694,7 @@ fn default_size(kind: Kind) -> Vec2 {
         Kind::UiPanel => vec2(240.0, 160.0),
         Kind::Line | Kind::Arrow => vec2(120.0, 0.0),
         Kind::Text => vec2(240.0, 22.0),
+        Kind::Doc => vec2(320.0, 48.0),
         _ => vec2(140.0, 90.0),
     }
 }
@@ -723,7 +743,7 @@ impl Canvas {
     /// is on a line or on something that takes no paint.
     fn plan_pour(&self, p: Pos2) -> Option<Pour> {
         let target = self.fill_target(p);
-        if let Some(el) = target.filter(|el| el.kind == Kind::Note || el.kind.is_widget()) {
+        if let Some(el) = target.filter(|el| el.kind.is_paper() || el.kind.is_widget()) {
             return Some(Pour { whole: Some(el.id.clone()), area: None, z: 0.0 });
         }
         // What is being painted on, if not the page itself.
@@ -796,7 +816,7 @@ impl Canvas {
     fn pour(&mut self, book: &mut Book, page: &str, at: Pos2) {
         let Some(pour) = self.plan_pour(at) else { return };
         if let Some(mut el) = pour.whole.as_ref().and_then(|id| self.find(id)).cloned() {
-            let see_through = self.see_through && el.kind != Kind::Note;
+            let see_through = self.see_through && !el.kind.is_paper();
             let fill = self.fill.map(|c| fill_ink(c, see_through));
             if el.fill == fill {
                 return;
@@ -836,7 +856,12 @@ impl Canvas {
     pub fn zoom_by(&mut self, factor: f32) {
         let center = self.view_center();
         self.zoom = (self.zoom * factor).clamp(0.1, 8.0);
-        self.pan = self.last_rect.size() / 2.0 - center.to_vec2() * self.zoom;
+        self.center_on(center);
+    }
+
+    /// Bring this place to the middle of the screen.
+    pub fn center_on(&mut self, at: Pos2) {
+        self.pan = self.last_rect.size() / 2.0 - at.to_vec2() * self.zoom;
     }
 
     pub fn reset_view(&mut self) {
@@ -861,7 +886,7 @@ impl Canvas {
             shown.width = first.width;
             if let Some(el) = picked.iter().find(|e| fillable(e)) {
                 shown.fills_selection = true;
-                shown.can_see_through = picked.iter().any(|e| fillable(e) && e.kind != Kind::Note);
+                shown.can_see_through = picked.iter().any(|e| fillable(e) && !e.kind.is_paper());
                 shown.fill = el.fill.map(|c| fill_ink(c, false));
                 if let Some(fill) = el.fill {
                     shown.see_through = !fill.is_opaque();
@@ -885,7 +910,7 @@ impl Canvas {
         for id in &self.selection {
             let Some(mut el) = self.find(id).cloned() else { continue };
             // A note is paper: always solid.
-            let note = el.kind == Kind::Note;
+            let note = el.kind.is_paper();
             match style {
                 Style::Line(color) => el.stroke = color,
                 Style::Width(width) => el.width = width,
@@ -920,6 +945,77 @@ impl Canvas {
             book.delete_element(page, &id);
         }
         self.commit(book, page);
+    }
+
+    /// Copy the selection, for pasting on any page. Returns whether it worked.
+    pub fn copy_selection(&mut self, ctx: &egui::Context, book: &Book) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let ids = self.with_contents(&self.selection);
+        let elements: Vec<Element> = self.elements.iter().filter(|el| ids.contains(&el.id)).cloned().collect();
+        match crate::clip::keep(book, &elements) {
+            Ok(text) => {
+                ctx.copy_text(text);
+                true
+            }
+            Err(e) => {
+                self.paste_error = Some(tf("Could not copy that: {e}", &[("e", &e)]));
+                false
+            }
+        }
+    }
+
+    pub fn cut_selection(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
+        if self.copy_selection(ctx, book) {
+            self.delete_selection(book, page);
+        }
+    }
+
+    /// Put copied things on the page, with their middle at `at`.
+    fn put_copied(&mut self, book: &mut Book, page: &str, elements: Vec<Element>, at: Pos2) {
+        let Some(bounds) = elements.iter().map(Element::rect).reduce(|a, b| a.union(b)) else { return };
+        let mut by = at - bounds.center();
+        // Not exactly on top of the last one that was pasted.
+        let first = &elements[0];
+        let taken = |by: Vec2| {
+            let spot = first.rect().translate(by);
+            let same = |el: &Element| el.kind == first.kind && (el.rect().min - spot.min).length() < 1.0;
+            self.elements.iter().any(|el| same(el) && (el.rect().max - spot.max).length() < 1.0)
+        };
+        while taken(by) {
+            by += Vec2::splat(16.0);
+        }
+
+        let originals: Vec<String> = elements.iter().map(|el| el.id.clone()).collect();
+        let renamed: HashMap<&String, String> = originals.iter().map(|id| (id, new_id())).collect();
+        let mut z = self.top_z();
+        let mut pasted = Vec::new();
+        for mut el in elements {
+            let id = renamed[&el.id].clone();
+            el.id = id.clone();
+            el.x += by.x;
+            el.y += by.y;
+            el.z = z;
+            z += 1.0;
+            match renamed.get(&el.parent) {
+                Some(parent) => el.parent = parent.clone(),
+                None => {
+                    // A window stays on its own; the rest goes into the one
+                    // it lands on.
+                    el.parent = match el.kind {
+                        Kind::UiWindow => String::new(),
+                        _ => self.container_at(&el, &originals),
+                    };
+                    pasted.push(id);
+                }
+            }
+            book.put_element(page, &el);
+        }
+        self.commit(book, page);
+        self.fix_stacking(book, page);
+        self.selection = pasted;
+        self.tool = Tool::Select;
     }
 
     /// Limit a move so that nothing leaves the container it sits in.
@@ -1176,7 +1272,7 @@ impl Canvas {
         self.commit(book, page);
         self.selection = vec![el.id.clone()];
         self.tool = Tool::Select;
-        if kind == Kind::Note {
+        if kind.is_paper() {
             self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true });
         }
     }
@@ -1319,33 +1415,51 @@ impl Canvas {
         Ok(())
     }
 
-    /// Put pasted pictures on the page: copied ones, such as screenshots, and
-    /// picture files copied in a file manager.
+    /// Put on the page what was copied from this or another one, or pasted
+    /// pictures: copied ones, such as screenshots, and picture files copied in
+    /// a file manager.
     fn paste(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
         let typing_elsewhere = self.editing.is_none() && ctx.egui_wants_keyboard_input();
         if !self.keys_enabled || typing_elsewhere {
             return;
         }
-        let (mut pictures, mut files) = (Vec::new(), Vec::new());
+        let (mut pictures, mut files, mut texts) = (Vec::new(), Vec::new(), Vec::new());
         ctx.input(|i| {
             for event in &i.events {
                 match event {
                     egui::Event::PasteImage(picture) => pictures.push(picture.clone()),
                     // While writing, a path is just text.
-                    egui::Event::Paste(text) if self.editing.is_none() => files.extend(picture_files(text)),
+                    egui::Event::Paste(text) if self.editing.is_none() => texts.push(text.clone()),
                     _ => {}
                 }
             }
         });
-        if pictures.is_empty() && files.is_empty() {
+        if pictures.is_empty() && texts.is_empty() {
             return;
+        }
+        let mut copied = Vec::new();
+        for text in texts {
+            match crate::clip::recall(&text) {
+                Some(clip) => copied.push(clip),
+                None => files.extend(picture_files(&text)),
+            }
         }
         // At the pointer if it is over the page, or else in the middle.
         let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|at| self.last_rect.contains(*at));
-        let mut at = match pointer {
-            Some(at) => ((at - self.last_rect.min - self.pan) / self.zoom).to_pos2(),
-            None => self.view_center(),
+        let now = ctx.cumulative_frame_nr();
+        let chosen = self.paste_at.take().filter(|(_, frame)| now <= frame + 3).map(|(at, _)| at);
+        let mut at = match (chosen, pointer) {
+            (Some(at), _) => at,
+            (None, Some(at)) => ((at - self.last_rect.min - self.pan) / self.zoom).to_pos2(),
+            (None, None) => self.view_center(),
         };
+        for clip in copied {
+            let elements = clip.unpack(book);
+            self.put_copied(book, page, elements, at);
+        }
+        if pictures.is_empty() && files.is_empty() {
+            return;
+        }
         let mut results = Vec::new();
         let mut added = Vec::new();
         for picture in pictures {
@@ -1363,7 +1477,10 @@ impl Canvas {
             at += Vec2::splat(24.0);
         }
         self.selection = added;
-        self.paste_error = results.into_iter().find_map(|result| result.err()).map(|e| e.to_string());
+        self.paste_error = results
+            .into_iter()
+            .find_map(|result| result.err())
+            .map(|e| tf("Could not insert that picture: {e}", &[("e", &e)]));
     }
 
     fn texture(&mut self, ctx: &egui::Context, book: &Book, hash: &str) {
@@ -1397,11 +1514,33 @@ impl Canvas {
                 el.text = edit.buf;
                 book.put_element(page, &el);
             }
+        } else if el.kind == Kind::Doc {
+            el.text = edit.buf;
+            if el.text.trim().is_empty() {
+                book.delete_element(page, &el.id);
+                self.selection.retain(|id| id != &el.id);
+            } else {
+                el.h = el.h.max(doc_height(ui.painter(), &el));
+                book.put_element(page, &el);
+            }
         }
         self.commit(book, page);
     }
 
-    fn finish_drag(&mut self, book: &mut Book, page: &str, shift: bool) {
+    /// What is selected once a selection frame from `start` to `cur` is let
+    /// go. With Shift, it adds to what was selected.
+    fn caught(&self, start: Pos2, cur: Pos2, shift: bool) -> Vec<String> {
+        let area = Rect::from_two_pos(start, cur);
+        let mut ids = if shift { self.selection.clone() } else { Vec::new() };
+        for el in &self.elements {
+            if area.intersects(el.rect()) && !ids.contains(&el.id) {
+                ids.push(el.id.clone());
+            }
+        }
+        ids
+    }
+
+    fn finish_drag(&mut self, painter: &Painter, book: &mut Book, page: &str, shift: bool) {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::None => {}
             Drag::Draw(points) => self.create_stroke(book, page, points),
@@ -1432,19 +1571,16 @@ impl Canvas {
                 }
             }
             Drag::Resize { handle, orig, cur } => {
-                book.put_element(page, &self.resized_in(&orig, handle, cur));
+                let mut el = self.resized_in(&orig, handle, cur);
+                if el.kind == Kind::Doc {
+                    el.w = el.w.max(80.0);
+                    el.h = el.h.max(doc_height(painter, &el));
+                }
+                book.put_element(page, &el);
                 self.commit(book, page);
             }
             Drag::Marquee { start, cur } => {
-                let area = Rect::from_two_pos(start, cur);
-                if !shift {
-                    self.selection.clear();
-                }
-                for el in &self.elements {
-                    if area.intersects(el.rect()) && !self.selection.contains(&el.id) {
-                        self.selection.push(el.id.clone());
-                    }
-                }
+                self.selection = self.caught(start, cur, shift);
             }
             Drag::Erase { any } => {
                 if any {
@@ -1482,6 +1618,15 @@ impl Canvas {
         }
         if dup {
             self.duplicate_selection(book, page);
+        }
+        // These come as events of their own, not as keys.
+        let (copy, cut) = ctx.input(|i| {
+            (i.events.contains(&egui::Event::Copy), i.events.contains(&egui::Event::Cut))
+        });
+        if cut {
+            self.cut_selection(ctx, book, page);
+        } else if copy {
+            self.copy_selection(ctx, book);
         }
         if all {
             self.select_all();
@@ -1673,7 +1818,7 @@ impl Canvas {
                 }
             }
             if resp.drag_stopped() {
-                self.finish_drag(book, page, shift);
+                self.finish_drag(&painter, book, page, shift);
             }
 
             if resp.clicked() {
@@ -1687,7 +1832,10 @@ impl Canvas {
                                     self.selection.push(id);
                                 }
                             }
-                            Some(id) => self.selection = vec![id],
+                            Some(id) => {
+                                self.press_in_doc(&painter, book, page, &id, at, view);
+                                self.selection = vec![id];
+                            }
                             None => self.selection.clear(),
                         },
                         Tool::Text => self.create_text(book, page, at),
@@ -1732,7 +1880,8 @@ impl Canvas {
 
         // ---------------------------------------------------- context menu
         if resp.secondary_clicked() {
-            if let Some(at) = resp.interact_pointer_pos().map(|s| view.w(s)) {
+            self.menu_at = resp.interact_pointer_pos().map(|s| view.w(s));
+            if let Some(at) = self.menu_at {
                 match self.hit_test(at, tol) {
                     Some(id) => {
                         if !self.selection.contains(&id) {
@@ -1745,7 +1894,19 @@ impl Canvas {
             }
         }
         let mut action = None;
-        if !self.selection.is_empty() {
+        let shortcut = |key| ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key));
+        if self.selection.is_empty() {
+            resp.context_menu(|ui| {
+                if ui.add(egui::Button::new(t("Paste")).shortcut_text(shortcut(Key::V))).clicked() {
+                    action = Some(MenuAction::Paste);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new(t("Select all")).shortcut_text(shortcut(Key::A))).clicked() {
+                    action = Some(MenuAction::SelectAll);
+                    ui.close();
+                }
+            });
+        } else {
             let single_text = self.selection.len() == 1
                 && self.find(&self.selection[0]).is_some_and(|e| e.kind.has_text());
             resp.context_menu(|ui| {
@@ -1753,6 +1914,17 @@ impl Canvas {
                     action = Some(MenuAction::EditText);
                     ui.close();
                 }
+                for (name, key, what) in [
+                    (t("Cut"), Key::X, MenuAction::Cut),
+                    (t("Copy"), Key::C, MenuAction::Copy),
+                    (t("Paste"), Key::V, MenuAction::Paste),
+                ] {
+                    if ui.add(egui::Button::new(name).shortcut_text(shortcut(key))).clicked() {
+                        action = Some(what);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui.button(t("Bring to front")).clicked() {
                     action = Some(MenuAction::Front);
                     ui.close();
@@ -1777,6 +1949,15 @@ impl Canvas {
         match action {
             Some(MenuAction::Front) => self.restack(book, page, true),
             Some(MenuAction::Back) => self.restack(book, page, false),
+            Some(MenuAction::Copy) => {
+                self.copy_selection(&ctx, book);
+            }
+            Some(MenuAction::Cut) => self.cut_selection(&ctx, book, page),
+            Some(MenuAction::Paste) => {
+                self.paste_at = self.menu_at.map(|at| (at, ctx.cumulative_frame_nr()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            Some(MenuAction::SelectAll) => self.select_all(),
             Some(MenuAction::Duplicate) => self.duplicate_selection(book, page),
             Some(MenuAction::Delete) => self.delete_selection(book, page),
             Some(MenuAction::EditText) => {
@@ -1820,12 +2001,18 @@ impl Canvas {
         }
 
         let editing_id = self.editing.as_ref().map(|e| e.id.clone());
+        // While a selection frame is drawn, what it would select shows already.
+        let caught = match &self.drag {
+            Drag::Marquee { start, cur } => Some(self.caught(*start, *cur, shift)),
+            _ => None,
+        };
+        let marked = caught.as_ref().unwrap_or(&self.selection);
         for el in &self.elements {
             // Somebody else is dragging this one: their live copy is painted below.
             if drafts.iter().any(|d| d.id == el.id) {
                 continue;
             }
-            let selected = self.selection.contains(&el.id);
+            let selected = marked.contains(&el.id);
             let shown: Cow<'_, Element> = match &self.drag {
                 Drag::Move { start, cur, ids, .. } if ids.contains(&el.id) => {
                     let mut moved = el.clone();
@@ -1852,8 +2039,9 @@ impl Canvas {
             let texture = self.textures.get(&shown.blob).and_then(|t| t.as_ref());
             let skip_text = editing_id.as_deref() == Some(el.id.as_str());
             paint_element(painter, view, &shown, p, skip_text, texture);
-            if selected {
-                paint_selection(painter, view, &shown, p, self.selection.len() == 1);
+            // A formatted note grows while it is written: no frame until then.
+            if selected && !(skip_text && el.kind == Kind::Doc) {
+                paint_selection(painter, view, &shown, p, caught.is_none() && marked.len() == 1);
             }
         }
 
@@ -1932,6 +2120,7 @@ impl Canvas {
                         Kind::Note => {
                             (r.shrink(8.0 * view.zoom), Align2::LEFT_TOP, Color32::from_rgb(0x2B, 0x2B, 0x2B))
                         }
+                        Kind::Doc => (r.shrink(DOC_PAD * view.zoom), Align2::LEFT_TOP, doc_inks(el, p).text),
                         Kind::UiWindow => {
                             let bar = Rect::from_min_size(r.min, vec2(r.width(), 24.0 * view.zoom));
                             (bar.shrink2(vec2(8.0 * view.zoom, 2.0)), Align2::LEFT_TOP, p.title_text)
@@ -1966,6 +2155,12 @@ impl Canvas {
                         .align(align)
                         .desired_rows(1)
                         .desired_width(area.width());
+                    let editor = if el.kind == Kind::Doc {
+                        let hint = t("# title, **bold**, - list, - [ ] to do");
+                        editor.hint_text(RichText::new(hint).font(page_font(size)))
+                    } else {
+                        editor
+                    };
                     let te = ui
                         .scope_builder(UiBuilder::new().max_rect(area), |ui| ui.add(editor))
                         .inner;
@@ -1987,6 +2182,30 @@ impl Canvas {
         }
 
         resp.hover_pos().map(|s| view.w(s))
+    }
+
+    /// Clicking a box in a formatted note ticks it, and clicking a link with
+    /// Ctrl held opens it.
+    fn press_in_doc(&mut self, painter: &Painter, book: &mut Book, page: &str, id: &str, at: Pos2, view: View) {
+        let Some(mut el) = self.find(id).filter(|el| el.kind == Kind::Doc).cloned() else { return };
+        let inks = doc_inks(&el, &crate::theme::pal_ctx(painter.ctx()));
+        let size = el.font * view.zoom;
+        let laid = markdown::lay_out(painter, &el.text, (el.rect().width() - 2.0 * DOC_PAD) * view.zoom, size, &inks);
+        let from = view.s(el.rect().min + Vec2::splat(DOC_PAD));
+        match laid.spot(view.s(at) - from) {
+            Some(markdown::Spot::Task(line)) => {
+                el.text = markdown::toggle(&el.text, line);
+                book.put_element(page, &el);
+                self.commit(book, page);
+            }
+            Some(markdown::Spot::Link(link)) if painter.ctx().input(|i| i.modifiers.command) => {
+                // Somebody else may have written it: only what a browser opens.
+                if link.starts_with("https://") || link.starts_with("http://") {
+                    painter.ctx().open_url(egui::OpenUrl::new_tab(link));
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The pointer shape that says what a press here would do, or what the
@@ -2177,6 +2396,32 @@ fn paint_label(painter: &Painter, area: Rect, text: &str, size: f32, color: Colo
     painter.with_clip_rect(area.expand(2.0).intersect(painter.clip_rect())).galley(pos, galley, color);
 }
 
+/// Room between the edge of a formatted note and its text.
+pub const DOC_PAD: f32 = 12.0;
+
+/// A formatted note is only a shade away from the page, unless it was filled.
+fn doc_paper(el: &Element, p: &Palette) -> Color32 {
+    el.fill.unwrap_or_else(|| p.canvas.lerp_to_gamma(p.text, if p.dark { 0.06 } else { 0.04 }))
+}
+
+fn doc_inks(el: &Element, p: &Palette) -> markdown::Inks {
+    let text = el.fill.map_or_else(|| adapt(el.stroke, p.dark), note_ink);
+    let paper = doc_paper(el, p);
+    markdown::Inks {
+        text,
+        weak: paper.lerp_to_gamma(text, 0.6),
+        accent: p.accent,
+        code: paper.lerp_to_gamma(text, 0.09),
+    }
+}
+
+/// How high a formatted note has to be to show all of its text.
+fn doc_height(painter: &Painter, el: &Element) -> f32 {
+    let none = Color32::WHITE;
+    let inks = markdown::Inks { text: none, weak: none, accent: none, code: none };
+    markdown::lay_out(painter, &el.text, el.rect().width() - 2.0 * DOC_PAD, el.font, &inks).height + 2.0 * DOC_PAD
+}
+
 fn paint_element(
     painter: &Painter,
     view: View,
@@ -2261,6 +2506,22 @@ fn paint_element(
                 let galley =
                     painter.layout(text.to_owned(), page_font(size), text_ink, pad.width().max(10.0));
                 painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, text_ink);
+            }
+        }
+        Kind::Doc => {
+            let inks = doc_inks(el, p);
+            let pad = DOC_PAD * zoom;
+            let width = r.width() - 2.0 * pad;
+            // With its signs while it is being written, and formatted after.
+            let raw = skip_text.then(|| painter.layout(el.text.clone(), page_font(size), inks.text, width.max(10.0)));
+            let laid = (!skip_text && size >= 3.0).then(|| markdown::lay_out(painter, text, width, size, &inks));
+            let inner = raw.map_or(0.0, |raw| raw.size().y).max(laid.as_ref().map_or(0.0, |laid| laid.height));
+            // It grows with what is written, also before that is stored.
+            let paper = r.with_max_y(r.bottom().max(r.top() + inner + 2.0 * pad));
+            painter.rect_filled(paper, 8.0 * zoom, doc_paper(el, p));
+            if let Some(laid) = laid {
+                let painter = painter.with_clip_rect(paper.intersect(painter.clip_rect()));
+                laid.paint(&painter, r.min + Vec2::splat(pad), &inks);
             }
         }
         Kind::Image => match texture {
