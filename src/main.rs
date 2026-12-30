@@ -32,6 +32,7 @@ mod app;
 mod assistants;
 mod book;
 mod canvas;
+mod clip;
 mod commands;
 mod connections;
 mod editor;

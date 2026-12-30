@@ -520,7 +520,7 @@ impl Editor {
                     &drafts,
                 );
                 if let Some(e) = self.canvas.paste_error.take() {
-                    self.notice = Some(tf("Could not insert that picture: {e}", &[("e", &e)]));
+                    self.notice = Some(e);
                 }
             }
             None => {
@@ -1636,8 +1636,8 @@ impl Editor {
         list.extend(some(has_page, &[NewSubsection, RenameSection, DeleteSection, InsertPicture]));
         list.extend(some(self.book.can_undo(), &[Undo]));
         list.extend(some(self.book.can_redo(), &[Redo]));
-        list.extend(some(has_page, &[SelectAll]));
-        list.extend(some(selected, &[Duplicate, DeleteSelection]));
+        list.extend(some(has_page, &[SelectAll, Paste]));
+        list.extend(some(selected, &[CopySelection, CutSelection, Duplicate, DeleteSelection]));
         list.extend([ZoomIn, ZoomOut, ResetView, Comments]);
         list.extend(some(self.session.is_some(), &[Chat]));
         list.extend([Share, AskClaude, Versions, RenameBook, BookIcon, Outline, Widgets, Grid, Minimap]);
@@ -1678,6 +1678,15 @@ impl Editor {
                 self.book.redo();
             }
             Command::SelectAll => self.canvas.select_all(),
+            Command::CopySelection => {
+                self.canvas.copy_selection(ctx, &self.book);
+            }
+            Command::CutSelection => {
+                if let Some(page) = page {
+                    self.canvas.cut_selection(ctx, &mut self.book, &page.id);
+                }
+            }
+            Command::Paste => ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste),
             Command::Duplicate => {
                 if let Some(page) = page {
                     self.canvas.duplicate_selection(&mut self.book, &page.id);

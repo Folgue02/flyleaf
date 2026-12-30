@@ -13,7 +13,7 @@ use egui_phosphor::regular as icons;
 
 use crate::book::{Book, Element, Kind, new_id};
 use crate::flood::{self, Barrier};
-use crate::i18n::t;
+use crate::i18n::{t, tf};
 use crate::keys::{Action, Keymap, Layout};
 use crate::theme::{self, Palette, font, page_font, pal};
 
@@ -224,6 +224,10 @@ pub struct RemoteCursor {
 enum MenuAction {
     Front,
     Back,
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
     Duplicate,
     Delete,
     EditText,
@@ -300,8 +304,13 @@ pub struct Canvas {
     pub layout: Layout,
     /// Cleared while a dialog is open so shortcuts do not reach the page.
     pub keys_enabled: bool,
-    /// Why the last paste did not work, for the editor to show.
+    /// Why the last copy or paste did not work, for the editor to show.
     pub paste_error: Option<String>,
+    /// Where "Paste" was chosen from the menu, and in which frame: the
+    /// clipboard's contents arrive in the next one, if it has any.
+    paste_at: Option<(Pos2, u64)>,
+    /// Where the menu was opened.
+    menu_at: Option<Pos2>,
     drag: Drag,
     editing: Option<Editing>,
     elements: Vec<Element>,
@@ -333,6 +342,8 @@ impl Default for Canvas {
             layout: Layout::English,
             keys_enabled: true,
             paste_error: None,
+            paste_at: None,
+            menu_at: None,
             drag: Drag::None,
             editing: None,
             elements: Vec::new(),
@@ -927,6 +938,77 @@ impl Canvas {
         self.commit(book, page);
     }
 
+    /// Copy the selection, for pasting on any page. Returns whether it worked.
+    pub fn copy_selection(&mut self, ctx: &egui::Context, book: &Book) -> bool {
+        if self.selection.is_empty() {
+            return false;
+        }
+        let ids = self.with_contents(&self.selection);
+        let elements: Vec<Element> = self.elements.iter().filter(|el| ids.contains(&el.id)).cloned().collect();
+        match crate::clip::keep(book, &elements) {
+            Ok(text) => {
+                ctx.copy_text(text);
+                true
+            }
+            Err(e) => {
+                self.paste_error = Some(tf("Could not copy that: {e}", &[("e", &e)]));
+                false
+            }
+        }
+    }
+
+    pub fn cut_selection(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
+        if self.copy_selection(ctx, book) {
+            self.delete_selection(book, page);
+        }
+    }
+
+    /// Put copied things on the page, with their middle at `at`.
+    fn put_copied(&mut self, book: &mut Book, page: &str, elements: Vec<Element>, at: Pos2) {
+        let Some(bounds) = elements.iter().map(Element::rect).reduce(|a, b| a.union(b)) else { return };
+        let mut by = at - bounds.center();
+        // Not exactly on top of the last one that was pasted.
+        let first = &elements[0];
+        let taken = |by: Vec2| {
+            let spot = first.rect().translate(by);
+            let same = |el: &Element| el.kind == first.kind && (el.rect().min - spot.min).length() < 1.0;
+            self.elements.iter().any(|el| same(el) && (el.rect().max - spot.max).length() < 1.0)
+        };
+        while taken(by) {
+            by += Vec2::splat(16.0);
+        }
+
+        let originals: Vec<String> = elements.iter().map(|el| el.id.clone()).collect();
+        let renamed: HashMap<&String, String> = originals.iter().map(|id| (id, new_id())).collect();
+        let mut z = self.top_z();
+        let mut pasted = Vec::new();
+        for mut el in elements {
+            let id = renamed[&el.id].clone();
+            el.id = id.clone();
+            el.x += by.x;
+            el.y += by.y;
+            el.z = z;
+            z += 1.0;
+            match renamed.get(&el.parent) {
+                Some(parent) => el.parent = parent.clone(),
+                None => {
+                    // A window stays on its own; the rest goes into the one
+                    // it lands on.
+                    el.parent = match el.kind {
+                        Kind::UiWindow => String::new(),
+                        _ => self.container_at(&el, &originals),
+                    };
+                    pasted.push(id);
+                }
+            }
+            book.put_element(page, &el);
+        }
+        self.commit(book, page);
+        self.fix_stacking(book, page);
+        self.selection = pasted;
+        self.tool = Tool::Select;
+    }
+
     /// Limit a move so that nothing leaves the container it sits in.
     fn confined_delta(&self, d: Vec2, ids: &[String]) -> Vec2 {
         let mut lo = Vec2::splat(f32::NEG_INFINITY);
@@ -1324,33 +1406,51 @@ impl Canvas {
         Ok(())
     }
 
-    /// Put pasted pictures on the page: copied ones, such as screenshots, and
-    /// picture files copied in a file manager.
+    /// Put on the page what was copied from this or another one, or pasted
+    /// pictures: copied ones, such as screenshots, and picture files copied in
+    /// a file manager.
     fn paste(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
         let typing_elsewhere = self.editing.is_none() && ctx.egui_wants_keyboard_input();
         if !self.keys_enabled || typing_elsewhere {
             return;
         }
-        let (mut pictures, mut files) = (Vec::new(), Vec::new());
+        let (mut pictures, mut files, mut texts) = (Vec::new(), Vec::new(), Vec::new());
         ctx.input(|i| {
             for event in &i.events {
                 match event {
                     egui::Event::PasteImage(picture) => pictures.push(picture.clone()),
                     // While writing, a path is just text.
-                    egui::Event::Paste(text) if self.editing.is_none() => files.extend(picture_files(text)),
+                    egui::Event::Paste(text) if self.editing.is_none() => texts.push(text.clone()),
                     _ => {}
                 }
             }
         });
-        if pictures.is_empty() && files.is_empty() {
+        if pictures.is_empty() && texts.is_empty() {
             return;
+        }
+        let mut copied = Vec::new();
+        for text in texts {
+            match crate::clip::recall(&text) {
+                Some(clip) => copied.push(clip),
+                None => files.extend(picture_files(&text)),
+            }
         }
         // At the pointer if it is over the page, or else in the middle.
         let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|at| self.last_rect.contains(*at));
-        let mut at = match pointer {
-            Some(at) => ((at - self.last_rect.min - self.pan) / self.zoom).to_pos2(),
-            None => self.view_center(),
+        let now = ctx.cumulative_frame_nr();
+        let chosen = self.paste_at.take().filter(|(_, frame)| now <= frame + 3).map(|(at, _)| at);
+        let mut at = match (chosen, pointer) {
+            (Some(at), _) => at,
+            (None, Some(at)) => ((at - self.last_rect.min - self.pan) / self.zoom).to_pos2(),
+            (None, None) => self.view_center(),
         };
+        for clip in copied {
+            let elements = clip.unpack(book);
+            self.put_copied(book, page, elements, at);
+        }
+        if pictures.is_empty() && files.is_empty() {
+            return;
+        }
         let mut results = Vec::new();
         let mut added = Vec::new();
         for picture in pictures {
@@ -1368,7 +1468,10 @@ impl Canvas {
             at += Vec2::splat(24.0);
         }
         self.selection = added;
-        self.paste_error = results.into_iter().find_map(|result| result.err()).map(|e| e.to_string());
+        self.paste_error = results
+            .into_iter()
+            .find_map(|result| result.err())
+            .map(|e| tf("Could not insert that picture: {e}", &[("e", &e)]));
     }
 
     fn texture(&mut self, ctx: &egui::Context, book: &Book, hash: &str) {
@@ -1487,6 +1590,15 @@ impl Canvas {
         }
         if dup {
             self.duplicate_selection(book, page);
+        }
+        // These come as events of their own, not as keys.
+        let (copy, cut) = ctx.input(|i| {
+            (i.events.contains(&egui::Event::Copy), i.events.contains(&egui::Event::Cut))
+        });
+        if cut {
+            self.cut_selection(ctx, book, page);
+        } else if copy {
+            self.copy_selection(ctx, book);
         }
         if all {
             self.select_all();
@@ -1737,7 +1849,8 @@ impl Canvas {
 
         // ---------------------------------------------------- context menu
         if resp.secondary_clicked() {
-            if let Some(at) = resp.interact_pointer_pos().map(|s| view.w(s)) {
+            self.menu_at = resp.interact_pointer_pos().map(|s| view.w(s));
+            if let Some(at) = self.menu_at {
                 match self.hit_test(at, tol) {
                     Some(id) => {
                         if !self.selection.contains(&id) {
@@ -1750,7 +1863,19 @@ impl Canvas {
             }
         }
         let mut action = None;
-        if !self.selection.is_empty() {
+        let shortcut = |key| ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key));
+        if self.selection.is_empty() {
+            resp.context_menu(|ui| {
+                if ui.add(egui::Button::new(t("Paste")).shortcut_text(shortcut(Key::V))).clicked() {
+                    action = Some(MenuAction::Paste);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new(t("Select all")).shortcut_text(shortcut(Key::A))).clicked() {
+                    action = Some(MenuAction::SelectAll);
+                    ui.close();
+                }
+            });
+        } else {
             let single_text = self.selection.len() == 1
                 && self.find(&self.selection[0]).is_some_and(|e| e.kind.has_text());
             resp.context_menu(|ui| {
@@ -1758,6 +1883,17 @@ impl Canvas {
                     action = Some(MenuAction::EditText);
                     ui.close();
                 }
+                for (name, key, what) in [
+                    (t("Cut"), Key::X, MenuAction::Cut),
+                    (t("Copy"), Key::C, MenuAction::Copy),
+                    (t("Paste"), Key::V, MenuAction::Paste),
+                ] {
+                    if ui.add(egui::Button::new(name).shortcut_text(shortcut(key))).clicked() {
+                        action = Some(what);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui.button(t("Bring to front")).clicked() {
                     action = Some(MenuAction::Front);
                     ui.close();
@@ -1782,6 +1918,15 @@ impl Canvas {
         match action {
             Some(MenuAction::Front) => self.restack(book, page, true),
             Some(MenuAction::Back) => self.restack(book, page, false),
+            Some(MenuAction::Copy) => {
+                self.copy_selection(&ctx, book);
+            }
+            Some(MenuAction::Cut) => self.cut_selection(&ctx, book, page),
+            Some(MenuAction::Paste) => {
+                self.paste_at = self.menu_at.map(|at| (at, ctx.cumulative_frame_nr()));
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+            }
+            Some(MenuAction::SelectAll) => self.select_all(),
             Some(MenuAction::Duplicate) => self.duplicate_selection(book, page),
             Some(MenuAction::Delete) => self.delete_selection(book, page),
             Some(MenuAction::EditText) => {

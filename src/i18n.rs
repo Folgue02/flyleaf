@@ -343,6 +343,11 @@ static TEXTS: &[[&str; 4]] = &[
     ["Edit text", "Text bearbeiten", "Editar texto", "Modifica testo"],
     ["Bring to front", "In den Vordergrund", "Traer al frente", "Porta in primo piano"],
     ["Send to back", "In den Hintergrund", "Enviar al fondo", "Porta in secondo piano"],
+    ["Copy", "Kopieren", "Copiar", "Copia"],
+    ["Cut", "Ausschneiden", "Cortar", "Taglia"],
+    ["Paste", "Einfügen", "Pegar", "Incolla"],
+    ["Copied from Flyleaf: {n}", "Aus Flyleaf kopiert: {n}", "Copiado de Flyleaf: {n}", "Copiato da Flyleaf: {n}"],
+    ["Could not copy that: {e}", "Das konnte nicht kopiert werden: {e}", "No se pudo copiar: {e}", "Impossibile copiare: {e}"],
     ["Duplicate", "Duplizieren", "Duplicar", "Duplica"],
     ["Del", "Entf", "Supr", "Canc"],
     // First start
