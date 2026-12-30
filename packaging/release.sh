@@ -17,11 +17,9 @@
 #
 # Needs, once:
 #   gh auth login
-#   docker                                   to build for Linux
+#   docker                                   to build for Linux and pack the Windows installer
 #   clang and llvm, and for Windows:         rustup target add x86_64-pc-windows-msvc
 #                                            cargo install --locked cargo-xwin
-#   wine, with Inno Setup 6.3 or newer       https://jrsoftware.org/isdl.php
-#                                            wine innosetup-6.x.x.exe
 
 set -euo pipefail
 
@@ -55,15 +53,10 @@ if ! command -v docker >/dev/null; then
 elif ! docker info >/dev/null 2>&1; then
     missing+=("docker is installed, but is not running or you may not use it")
 fi
-for tool in clang llvm-rc cargo-xwin wine; do
+for tool in clang llvm-rc cargo-xwin; do
     command -v "$tool" >/dev/null || missing+=("$tool")
 done
 rustup target list --installed | grep -qx "$target" || missing+=("rustup target add $target")
-iscc=
-for folder in "${WINEPREFIX:-$HOME/.wine}"/drive_c/{"Program Files (x86)","Program Files",users/*/AppData/Local/Programs}/"Inno Setup "*; do
-    [ -f "$folder/ISCC.exe" ] && iscc="$folder/ISCC.exe"
-done
-[ -n "$iscc" ] || missing+=("Inno Setup, installed in wine: https://jrsoftware.org/isdl.php")
 if [ $build_only = no ]; then
     gh auth status >/dev/null 2>&1 || missing+=("a GitHub login: gh auth login")
 fi
@@ -117,8 +110,11 @@ mv packaging/linux/out/flyleaf-"$version"-linux-*.tar.gz "$dist/"
 
 step "Windows ($jobs jobs)"
 cargo xwin build --release --locked --target "$target" --jobs "$jobs"
-WINEDEBUG=-all wine "$iscc" "/DAppVersion=$version" "/DTarget=target\\$target\\release" \
-    "$(WINEDEBUG=-all winepath --windows "$root/packaging/windows/flyleaf.iss")"
+mkdir -p packaging/windows/out
+docker build --quiet --tag flyleaf-installer packaging/windows >/dev/null
+docker run --rm --user "$(id -u):$(id -g)" --volume "$root:/src" --workdir /src \
+    flyleaf-installer makensis -V2 -WX "-DVERSION=$version" \
+    "-DPROGRAM=/src/target/$target/release/flyleaf.exe" packaging/windows/flyleaf.nsi
 mv "packaging/windows/out/Flyleaf-$version-setup.exe" "$dist/"
 
 (cd "$dist" && sha256sum -- *.tar.gz *.exe > SHA256SUMS.txt)
