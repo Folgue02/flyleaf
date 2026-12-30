@@ -300,6 +300,8 @@ pub struct Canvas {
     pub layout: Layout,
     /// Cleared while a dialog is open so shortcuts do not reach the page.
     pub keys_enabled: bool,
+    /// Why the last paste did not work, for the editor to show.
+    pub paste_error: Option<String>,
     drag: Drag,
     editing: Option<Editing>,
     elements: Vec<Element>,
@@ -330,6 +332,7 @@ impl Default for Canvas {
             keymap: Keymap::default(),
             layout: Layout::English,
             keys_enabled: true,
+            paste_error: None,
             drag: Drag::None,
             editing: None,
             elements: Vec::new(),
@@ -545,6 +548,42 @@ fn paint_bucket(ctx: &egui::Context, at: Pos2, color: Option<Color32>, works: bo
         let red = Stroke::new(1.6, Color32::from_rgb(0xD8, 0x4A, 0x38));
         painter.line_segment([spot(-4.0, 0.5), spot(4.0, -8.5)], red);
     }
+}
+
+/// The picture files in pasted text, if it consists of nothing else: file
+/// managers copy files as a list of paths or `file://` addresses.
+fn picture_files(text: &str) -> Vec<std::path::PathBuf> {
+    let file = |line: &str| {
+        let path = match line.strip_prefix("file://") {
+            Some(address) => {
+                let path = percent_decoded(address)?;
+                // file:///C:/picture.png
+                if cfg!(windows) { path.trim_start_matches('/').to_owned() } else { path }
+            }
+            None => line.trim_matches('"').to_owned(),
+        };
+        let path = std::path::PathBuf::from(path);
+        let kind = path.extension()?.to_str()?.to_ascii_lowercase();
+        let known = ["png", "jpg", "jpeg", "gif", "webp", "bmp"].contains(&kind.as_str());
+        (known && path.is_absolute() && path.is_file()).then_some(path)
+    };
+    let lines = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    lines.map(file).collect::<Option<Vec<_>>>().unwrap_or_default()
+}
+
+fn percent_decoded(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            let digit = |b: Option<u8>| (b? as char).to_digit(16);
+            let (high, low) = (digit(bytes.next())?, digit(bytes.next())?);
+            out.push((high * 16 + low) as u8);
+        } else {
+            out.push(b);
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
@@ -867,6 +906,11 @@ impl Canvas {
         }
     }
 
+    pub fn select_all(&mut self) {
+        self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
+        self.tool = Tool::Select;
+    }
+
     pub fn delete_selection(&mut self, book: &mut Book, page: &str) {
         if self.selection.is_empty() {
             return;
@@ -998,7 +1042,7 @@ impl Canvas {
         self.commit(book, page);
     }
 
-    fn duplicate_selection(&mut self, book: &mut Book, page: &str) {
+    pub fn duplicate_selection(&mut self, book: &mut Book, page: &str) {
         let ids = self.with_contents(&self.selection);
         let renamed: HashMap<String, String> =
             ids.iter().map(|id| (id.clone(), new_id())).collect();
@@ -1235,13 +1279,29 @@ impl Canvas {
         at: Pos2,
     ) -> anyhow::Result<()> {
         let img = image::load_from_memory(&bytes)?;
-        let (bytes, img) = if img.width().max(img.height()) > 2000 {
-            let small = img.thumbnail(2000, 2000);
-            let mut out = std::io::Cursor::new(Vec::new());
-            small.write_to(&mut out, image::ImageFormat::Png)?;
-            (out.into_inner(), small)
-        } else {
-            (bytes, img)
+        // Files of kinds that cannot be shown everywhere, such as BMP, become PNG.
+        let file = crate::render::mime(&bytes).is_some().then_some(bytes);
+        self.insert_picture(book, page, img, file, at)
+    }
+
+    /// `file` is the picture as it was stored, if it was.
+    fn insert_picture(
+        &mut self,
+        book: &mut Book,
+        page: &str,
+        img: image::DynamicImage,
+        file: Option<Vec<u8>>,
+        at: Pos2,
+    ) -> anyhow::Result<()> {
+        let large = img.width().max(img.height()) > 2000;
+        let img = if large { img.thumbnail(2000, 2000) } else { img };
+        let bytes = match file.filter(|_| !large) {
+            Some(bytes) => bytes,
+            None => {
+                let mut out = std::io::Cursor::new(Vec::new());
+                img.write_to(&mut out, image::ImageFormat::Png)?;
+                out.into_inner()
+            }
         };
         let (iw, ih) = (img.width() as f32, img.height() as f32);
         let scale = (480.0 / iw.max(ih)).min(1.0);
@@ -1257,6 +1317,53 @@ impl Canvas {
         self.selection = vec![el.id];
         self.tool = Tool::Select;
         Ok(())
+    }
+
+    /// Put pasted pictures on the page: copied ones, such as screenshots, and
+    /// picture files copied in a file manager.
+    fn paste(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
+        let typing_elsewhere = self.editing.is_none() && ctx.egui_wants_keyboard_input();
+        if !self.keys_enabled || typing_elsewhere {
+            return;
+        }
+        let (mut pictures, mut files) = (Vec::new(), Vec::new());
+        ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    egui::Event::PasteImage(picture) => pictures.push(picture.clone()),
+                    // While writing, a path is just text.
+                    egui::Event::Paste(text) if self.editing.is_none() => files.extend(picture_files(text)),
+                    _ => {}
+                }
+            }
+        });
+        if pictures.is_empty() && files.is_empty() {
+            return;
+        }
+        // At the pointer if it is over the page, or else in the middle.
+        let pointer = ctx.input(|i| i.pointer.hover_pos()).filter(|at| self.last_rect.contains(*at));
+        let mut at = match pointer {
+            Some(at) => ((at - self.last_rect.min - self.pan) / self.zoom).to_pos2(),
+            None => self.view_center(),
+        };
+        let mut results = Vec::new();
+        let mut added = Vec::new();
+        for picture in pictures {
+            let [w, h] = picture.resolution();
+            let pixels = picture.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+            let Some(img) = image::RgbaImage::from_raw(w as u32, h as u32, pixels) else { continue };
+            results.push(self.insert_picture(book, page, img.into(), None, at));
+            added.append(&mut self.selection);
+            at += Vec2::splat(24.0);
+        }
+        for file in files {
+            let bytes = std::fs::read(&file).map_err(anyhow::Error::from);
+            results.push(bytes.and_then(|bytes| self.insert_image(book, page, bytes, at)));
+            added.append(&mut self.selection);
+            at += Vec2::splat(24.0);
+        }
+        self.selection = added;
+        self.paste_error = results.into_iter().find_map(|result| result.err()).map(|e| e.to_string());
     }
 
     fn texture(&mut self, ctx: &egui::Context, book: &Book, hash: &str) {
@@ -1377,8 +1484,7 @@ impl Canvas {
             self.duplicate_selection(book, page);
         }
         if all {
-            self.selection = self.elements.iter().map(|e| e.id.clone()).collect();
-            self.tool = Tool::Select;
+            self.select_all();
         }
         if esc {
             self.selection.clear();
@@ -1682,6 +1788,7 @@ impl Canvas {
         }
 
         self.keyboard(&ctx, book, page);
+        self.paste(&ctx, book, page);
 
         // ------------------------------------------------- dropped pictures
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
@@ -2389,8 +2496,9 @@ impl Canvas {
     /// Overview of the whole page in the corner. Click or drag in it to move
     /// the view.
     fn minimap(&mut self, ui: &mut Ui, canvas: Rect, view: View, p: &Palette) {
-        let size = vec2(180.0, 120.0);
-        if canvas.width() < size.x * 2.0 || canvas.height() < size.y * 2.0 {
+        let width = (canvas.width() * 0.24).clamp(110.0, 180.0);
+        let size = vec2(width, width / 1.5);
+        if canvas.width() < 360.0 || canvas.height() < size.y * 2.0 {
             return;
         }
         let frame = Rect::from_min_size(canvas.right_bottom() - size - vec2(12.0, 12.0), size);

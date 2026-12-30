@@ -2,7 +2,8 @@
 # Builds Flyleaf and packs it, with its installer, into a .tar.gz for Linux.
 #
 #   packaging/linux/build-tarball.sh             build, then pack
-#   packaging/linux/build-tarball.sh --no-build  pack target/release/flyleaf
+#   packaging/linux/build-tarball.sh --no-build  pack target/release/flyleaf, or
+#                                                the program named in $BINARY
 #
 # Result: packaging/linux/out/flyleaf-<version>-linux-<processor>.tar.gz.
 # Whoever downloads it unpacks it and runs ./install.sh; Rust is not needed.
@@ -22,7 +23,7 @@ trap 'rm -rf -- "${stage:?}"' EXIT
 top="$stage/$name"
 
 # The same layout as the source, so that one install script serves both.
-install -Dm755 "$root/target/release/flyleaf" "$top/bin/flyleaf"
+install -Dm755 "${BINARY:-$root/target/release/flyleaf}" "$top/bin/flyleaf"
 install -Dm755 "$root/packaging/linux/install.sh" "$top/packaging/linux/install.sh"
 install -Dm644 "$root/packaging/linux/flyleaf.desktop" "$top/packaging/linux/flyleaf.desktop"
 install -Dm644 "$root/packaging/icons/flyleaf.svg" "$top/packaging/icons/flyleaf.svg"

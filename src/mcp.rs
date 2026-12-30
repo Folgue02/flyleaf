@@ -11,8 +11,9 @@ use std::io::{BufRead, Write};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
-use crate::book::{self, Book};
+use crate::book::{self, Book, Element, Kind};
 use crate::export::{self, Scope};
+use crate::handover::Handover;
 use crate::render;
 
 const PROTOCOL: &str = "2025-06-18";
@@ -47,6 +48,20 @@ fn tools() -> Value {
                     "page": { "type": "string", "description": "Page id or title" },
                 },
                 "required": ["book", "page"],
+            },
+            "annotations": read_only,
+        },
+        {
+            "name": "view_image",
+            "description": "Look at one picture on a page by itself and in full detail, for example to read small text in a screenshot. view_page lists the pictures of a page with their ids.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "book": { "type": "string", "description": "Book id or title" },
+                    "page": { "type": "string", "description": "Page id or title" },
+                    "image": { "type": "string", "description": "Image id, as listed by view_page" },
+                },
+                "required": ["book", "page", "image"],
             },
             "annotations": read_only,
         },
@@ -108,6 +123,10 @@ fn page_id(book: &Book, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("No page called \"{name}\". Use get_outline to see the pages."))
 }
 
+fn images(book: &Book, page: &str) -> Vec<Element> {
+    book.elements(page).into_iter().filter(|el| el.kind == Kind::Image).collect()
+}
+
 fn section_id(book: &Book, name: &str) -> Option<String> {
     let outline = book.outline();
     outline
@@ -154,7 +173,18 @@ fn call(name: &str, args: &Value, author: &str) -> Result<Value, String> {
         "view_page" => {
             let book = open(arg(args, "book")?)?;
             let page = page_id(&book, arg(args, "page")?)?;
-            let described = export::markdown(&book, &Scope::Page(page.clone()));
+            let mut described = export::markdown(&book, &Scope::Page(page.clone()));
+            let images = images(&book, &page);
+            if !images.is_empty() {
+                described += "\n\nPictures on this page, to open in full detail with view_image:\n";
+                for el in images {
+                    let r = el.rect();
+                    described += &format!(
+                        "- id {}: at ({:.0}, {:.0}), size {:.0} × {:.0}\n",
+                        el.id, r.left(), r.top(), r.width(), r.height()
+                    );
+                }
+            }
             let mut content = vec![json!({ "type": "text", "text": described })];
             match render::png(&book, &page) {
                 Ok(png) => content.push(json!({
@@ -165,6 +195,21 @@ fn call(name: &str, args: &Value, author: &str) -> Result<Value, String> {
                 Err(e) => content.push(json!({ "type": "text", "text": format!("(The picture could not be drawn: {e})") })),
             }
             Ok(Value::Array(content))
+        }
+        "view_image" => {
+            let book = open(arg(args, "book")?)?;
+            let page = page_id(&book, arg(args, "page")?)?;
+            let id = arg(args, "image")?;
+            let el = images(&book, &page).into_iter().find(|el| el.id == id).ok_or_else(|| {
+                format!("No picture with id \"{id}\" on that page. Use view_page to see which there are.")
+            })?;
+            let (mime, bytes) =
+                render::picture(&book, &el).map_err(|e| format!("Could not open that picture: {e}"))?;
+            Ok(json!([{
+                "type": "image",
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+                "mimeType": mime,
+            }]))
         }
         "read_book" => {
             let book = open(arg(args, "book")?)?;
@@ -198,6 +243,9 @@ pub fn run() {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     let mut author = "AI assistant".to_owned();
+    let mut handover = Handover::new();
+    // The assistant's opening message, for a newer Flyleaf that takes over.
+    let mut hello: Option<String> = None;
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -209,42 +257,71 @@ pub fn run() {
             let _ = stdout.flush();
             continue;
         };
-        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
         // Notifications carry no id and get no answer.
-        let Some(id) = msg.get("id").filter(|id| !id.is_null()).cloned() else { continue };
-        let params = msg.get("params").cloned().unwrap_or(Value::Null);
-        let result = match method {
-            "initialize" => {
-                if let Some(name) = params.pointer("/clientInfo/name").and_then(Value::as_str) {
-                    // "claude-ai" and friends read better as a person-like name.
-                    author = if name.to_ascii_lowercase().contains("claude") { "Claude".to_owned() } else { name.to_owned() };
-                }
-                let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
-                Ok(json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "flyleaf", "title": "Flyleaf", "version": env!("CARGO_PKG_VERSION") },
-                    "instructions": "Flyleaf is the user's whiteboard notebook app. Books contain sections, sections contain pages, and pages hold sketches, diagrams, notes and interface mock-ups. Start with list_books, then get_outline, then view_page to see a page. You can leave feedback with add_comment; you cannot edit pages.",
-                }))
+        let id = msg.get("id").filter(|id| !id.is_null());
+        let updated = handover.check(hello.as_deref());
+        // The newer one may have other tools than those the assistant knows.
+        let news = updated && hello.is_some();
+        if msg.get("method").and_then(Value::as_str) == Some("initialize") {
+            if let Some(name) = msg.pointer("/params/clientInfo/name").and_then(Value::as_str) {
+                crate::assistants::started_by(name);
+                // "claude-ai" and friends read better as a person-like name.
+                author = if name.to_ascii_lowercase().contains("claude") { "Claude".to_owned() } else { name.to_owned() };
             }
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
-            "tools/call" => {
-                let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-                let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                Ok(match call(name, &args, &author) {
-                    Ok(content) => json!({ "content": content, "isError": false }),
-                    Err(message) => json!({ "content": text(message), "isError": true }),
-                })
+            hello = Some(line.clone());
+        }
+
+        let reply = match handover.forward(&line, id, &mut stdout) {
+            Some(Ok(())) => None,
+            // Not answered from here instead: it may have been half done.
+            Some(Err(_)) => id.map(|id| {
+                let error = json!({ "code": -32603, "message": "Flyleaf was just being updated. Try again." });
+                json!({ "jsonrpc": "2.0", "id": id, "error": error })
+            }),
+            None => id.map(|id| answer(&msg, id, &author)),
+        };
+        if let Some(reply) = reply {
+            if writeln!(stdout, "{reply}").is_err() {
+                break;
             }
-            _ => Err(json!({ "code": -32601, "message": format!("Method not found: {method}") })),
-        };
-        let reply = match result {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
-        };
-        if writeln!(stdout, "{reply}").is_err() || stdout.flush().is_err() {
+        }
+        if news {
+            let changed = json!({ "jsonrpc": "2.0", "method": "notifications/tools/list_changed" });
+            let _ = writeln!(stdout, "{changed}");
+        }
+        if stdout.flush().is_err() {
             break;
         }
+    }
+}
+
+fn answer(msg: &Value, id: &Value, author: &str) -> Value {
+    let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    let result = match method {
+        "initialize" => {
+            let version = params.get("protocolVersion").and_then(Value::as_str).unwrap_or(PROTOCOL);
+            Ok(json!({
+                "protocolVersion": version,
+                "capabilities": { "tools": { "listChanged": true } },
+                "serverInfo": { "name": "flyleaf", "title": "Flyleaf", "version": env!("CARGO_PKG_VERSION") },
+                "instructions": "Flyleaf is the user's whiteboard notebook app. Books contain sections, sections contain pages, and pages hold sketches, diagrams, notes and interface mock-ups. Start with list_books, then get_outline, then view_page to see a page, and view_image for the details of a picture on it. You can leave feedback with add_comment; you cannot edit pages.",
+            }))
+        }
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tools() })),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            Ok(match call(name, &args, author) {
+                Ok(content) => json!({ "content": content, "isError": false }),
+                Err(message) => json!({ "content": text(message), "isError": true }),
+            })
+        }
+        _ => Err(json!({ "code": -32601, "message": format!("Method not found: {method}") })),
+    };
+    match result {
+        Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+        Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
     }
 }

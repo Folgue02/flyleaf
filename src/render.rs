@@ -1,5 +1,5 @@
 //! Draws a page to a picture without a window: the page is written as SVG and
-//! rasterized. Used to show pages to AI assistants and to export pictures.
+//! rasterized. Used to show pages to AI assistants.
 //! Always uses the light theme, since the result is read on its own.
 
 use std::fmt::Write as _;
@@ -90,13 +90,55 @@ fn text_block(out: &mut String, area: Rect, text: &str, size: f32, color: &str, 
     }
 }
 
-fn mime(bytes: &[u8]) -> Option<&'static str> {
+/// The kind of a picture file, if it is one that browsers, SVG and AI
+/// assistants can show.
+pub fn mime(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
         [0xFF, 0xD8, ..] => Some("image/jpeg"),
         [b'G', b'I', b'F', ..] => Some("image/gif"),
         [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => Some("image/webp"),
         _ => None,
+    }
+}
+
+/// A stored picture in a format that can be shown everywhere: as it is, or as
+/// PNG (books may hold BMP files from before those were converted).
+fn showable(bytes: Vec<u8>) -> Option<(&'static str, Vec<u8>)> {
+    if let Some(mime) = mime(&bytes) {
+        return Some((mime, bytes));
+    }
+    let mut out = std::io::Cursor::new(Vec::new());
+    image::load_from_memory(&bytes).ok()?.write_to(&mut out, image::ImageFormat::Png).ok()?;
+    Some(("image/png", out.into_inner()))
+}
+
+/// One picture on a page, on its own and as large as it is stored. Large files
+/// are sent as JPEG, since assistants refuse results that are too long.
+pub fn picture(book: &Book, el: &Element) -> Result<(&'static str, Vec<u8>)> {
+    const MOST: usize = 700_000;
+    let missing = || anyhow!("this picture is missing or damaged");
+    let (mime, bytes) = book.blob(&el.blob).and_then(showable).ok_or_else(missing)?;
+    if bytes.len() <= MOST {
+        return Ok((mime, bytes));
+    }
+    // JPEG has no transparency: on white, like the page.
+    let mut flat = image::load_from_memory(&bytes)?.to_rgba8();
+    for pixel in flat.pixels_mut() {
+        let [r, g, b, a] = pixel.0;
+        let on_white = |v: u8| ((v as u32 * a as u32 + 255 * (255 - a as u32)) / 255) as u8;
+        pixel.0 = [on_white(r), on_white(g), on_white(b), 255];
+    }
+    let mut img = image::DynamicImage::from(image::DynamicImage::from(flat).to_rgb8());
+    loop {
+        for quality in [90, 75, 60] {
+            let mut out = Vec::new();
+            img.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality))?;
+            if out.len() <= MOST {
+                return Ok(("image/jpeg", out));
+            }
+        }
+        img = img.thumbnail(img.width() * 3 / 4, img.height() * 3 / 4);
     }
 }
 
@@ -180,7 +222,7 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             text_block(out, r.shrink(8.0), text, el.font, &text_ink, Across::Left, Down::Top);
         }
         Kind::Image => {
-            let data = book.blob(&el.blob).and_then(|bytes| mime(&bytes).map(|m| (m, bytes)));
+            let data = book.blob(&el.blob).and_then(showable);
             match data {
                 Some((mime, bytes)) => {
                     let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);

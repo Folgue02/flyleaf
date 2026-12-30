@@ -12,10 +12,14 @@ use egui::{
 use crate::app::{ConfirmAction, Dialog, PromptAction};
 use egui_phosphor::regular as icons;
 
-use crate::book::{Book, Chapter, Comment, Element, ElementWire, Kind, ago, branch, now_ms};
+use crate::book::{Book, Chapter, PageInfo, Comment, Element, ElementWire, Kind, ago, branch, now_ms};
 use crate::canvas::{Canvas, RemoteCursor, ShownStyle, Style, Tool, adapt, fill_ink, widget_preview};
+use crate::commands::{self, Command};
+use crate::finder::Entry;
+use crate::fit::{Part, Show, fit};
 use crate::i18n::{t, tf};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
+use crate::picker::Picker;
 use crate::settings::Settings;
 use crate::settings_dialog::SettingsDialog;
 use crate::theme::{self, Avatars, pal};
@@ -57,6 +61,8 @@ pub struct EditorOut {
     /// Go back to the library.
     pub close: bool,
     pub dialog: Option<Dialog>,
+    /// Open the page finder.
+    pub find: bool,
     pub settings_changed: bool,
 }
 
@@ -70,6 +76,39 @@ enum SideTab {
 enum CommentAction {
     Resolve(String, bool),
     Delete(String),
+}
+
+/// The panels beside the page.
+#[derive(Clone, Copy, PartialEq)]
+enum Side {
+    Outline,
+    Palette,
+    /// Chat or comments.
+    Talk,
+}
+
+/// The page keeps at least this width; panels give way to it.
+const PAGE_WIDTH: f32 = 320.0;
+
+/// A button of the title bar.
+struct BarItem {
+    command: Command,
+    icon: &'static str,
+    name: String,
+    /// Shown even when the name is not.
+    count: usize,
+    tip: &'static str,
+    selected: bool,
+}
+
+impl BarItem {
+    fn label(&self, show: Show) -> String {
+        let count = if self.count > 0 { format!(" ({})", self.count) } else { String::new() };
+        match show {
+            Show::Small => format!("{}{count}", self.icon),
+            _ => format!("{} {}{count}", self.icon, self.name),
+        }
+    }
 }
 
 enum OutlineAction {
@@ -86,6 +125,8 @@ enum OutlineAction {
 pub struct Editor {
     pub book: Book,
     pub page: Option<String>,
+    /// Pages in the order they were last looked at, the latest first.
+    recent: Vec<String>,
     pub canvas: Canvas,
     pub session: Option<Session>,
     pub chat: Vec<ChatLine>,
@@ -108,6 +149,14 @@ pub struct Editor {
     sent_draft: Vec<Element>,
     last_draft: Instant,
     side_tab: SideTab,
+    /// The panels there is room for now, and how wide each was last.
+    shown: Vec<Side>,
+    side_widths: [f32; 3],
+    /// Panels in the order they were last opened, the latest first.
+    side_order: Vec<Side>,
+    /// The first of those was opened by hand: show it even if the page gets
+    /// narrow.
+    side_wanted: bool,
     comment_input: String,
     /// Section whose comments are shown; `None` shows the current page's.
     comment_section: Option<String>,
@@ -120,6 +169,8 @@ pub struct Editor {
     palette_drag: Option<Tool>,
     last_inbox: Instant,
     mixing: Option<Mixing>,
+    icon_picker: Picker<anyhow::Result<Vec<u8>>>,
+    image_picker: Picker<std::io::Result<Vec<u8>>>,
 }
 
 impl Drop for Editor {
@@ -136,6 +187,7 @@ impl Editor {
         Self {
             book,
             page,
+            recent: Vec::new(),
             canvas: Canvas::default(),
             session,
             chat,
@@ -153,6 +205,10 @@ impl Editor {
             sent_draft: Vec::new(),
             last_draft: Instant::now(),
             side_tab: SideTab::Chat,
+            shown: Vec::new(),
+            side_widths: [210.0, 176.0, 260.0],
+            side_order: vec![Side::Outline, Side::Talk, Side::Palette],
+            side_wanted: false,
             comment_input: String::new(),
             comment_section: None,
             open_comments: false,
@@ -161,6 +217,8 @@ impl Editor {
             palette_drag: None,
             last_inbox: Instant::now() - Duration::from_secs(60),
             mixing: None,
+            icon_picker: Picker::default(),
+            image_picker: Picker::default(),
         }
     }
 
@@ -219,7 +277,7 @@ impl Editor {
                         if !focused && settings.message_sound {
                             crate::sound::bubble(settings.sound_volume);
                         }
-                        if !settings.chat_open || self.side_tab != SideTab::Chat {
+                        if !self.shown.contains(&Side::Talk) || self.side_tab != SideTab::Chat {
                             self.unread += 1;
                         }
                     }
@@ -366,27 +424,38 @@ impl Editor {
                 outline.iter().flat_map(|c| c.pages.iter()).next().map(|p| p.id.clone());
         }
 
+        // Not while a dialog is open: the page may only be a preview then.
+        if self.canvas.keys_enabled && self.page.as_ref() != self.recent.first() {
+            if let Some(page) = self.page.clone() {
+                self.recent.retain(|id| id != &page);
+                self.recent.insert(0, page);
+            }
+        }
+
+        self.take_pictures();
         if self.comments_rev != self.book.rev {
             self.comments = self.book.comments();
             self.comments_rev = self.book.rev;
         }
 
+        if std::mem::take(&mut self.open_comments) {
+            self.side_tab = SideTab::Comments;
+            settings.chat_open = true;
+            out.settings_changed = true;
+            self.bring_forward(Side::Talk);
+        }
+        self.choose_sides(ui.available_width(), settings);
+
         self.title_bar(ui, settings, &mut out);
         self.tool_bar(ui, settings, &mut out);
         self.status_bar(ui);
-        self.outline_panel(ui, &outline, &mut out);
-        if settings.show_widgets {
+        if self.shown.contains(&Side::Outline) {
+            self.outline_panel(ui, &outline, &mut out);
+        }
+        if self.shown.contains(&Side::Palette) {
             self.palette_panel(ui, settings, &mut out);
         }
-        if std::mem::take(&mut self.open_comments) {
-            self.side_tab = SideTab::Comments;
-            if !settings.chat_open {
-                settings.chat_open = true;
-                out.settings_changed = true;
-            }
-        }
-        // Chat needs somebody to talk to; comments belong to the book.
-        if settings.chat_open && (self.session.is_some() || self.side_tab == SideTab::Comments) {
+        if self.shown.contains(&Side::Talk) {
             if self.side_tab == SideTab::Chat {
                 self.unread = 0;
             }
@@ -448,6 +517,9 @@ impl Editor {
                     &cursors,
                     &drafts,
                 );
+                if let Some(e) = self.canvas.paste_error.take() {
+                    self.notice = Some(tf("Could not insert that picture: {e}", &[("e", &e)]));
+                }
             }
             None => {
                 let p = pal(ui);
@@ -463,6 +535,61 @@ impl Editor {
         self.palette_dragging(&ctx);
         self.send_presence(&ctx, settings, cursor);
         out
+    }
+
+    fn is_on(&self, side: Side, settings: &Settings) -> bool {
+        match side {
+            Side::Outline => settings.show_outline,
+            Side::Palette => settings.show_widgets,
+            // Chat needs somebody to talk to; comments belong to the book.
+            Side::Talk => settings.chat_open && (self.session.is_some() || self.side_tab == SideTab::Comments),
+        }
+    }
+
+    /// Which of the open panels are shown: those opened last, as long as the
+    /// page keeps enough room. The others return when the window grows.
+    fn choose_sides(&mut self, width: f32, settings: &Settings) {
+        let mut left = width - PAGE_WIDTH;
+        let mut shown = Vec::new();
+        for (i, &side) in self.side_order.iter().enumerate() {
+            if !self.is_on(side, settings) {
+                continue;
+            }
+            // One that was dragged wider can be narrowed again.
+            let needs = self.side_widths[side as usize].min([210.0, 176.0, 260.0][side as usize]);
+            if needs <= left || (i == 0 && self.side_wanted) {
+                left -= needs;
+                shown.push(side);
+            }
+        }
+        self.shown = shown;
+    }
+
+    /// How wide a panel can get with the page and the panels in `after`, which
+    /// are not drawn yet, beside it.
+    fn widest(&self, ui: &Ui, after: &[Side]) -> f32 {
+        let after = after.iter().filter(|side| self.shown.contains(side));
+        ui.available_width() - PAGE_WIDTH - after.map(|side| self.side_widths[*side as usize]).sum::<f32>()
+    }
+
+    fn bring_forward(&mut self, side: Side) {
+        self.side_order.retain(|other| *other != side);
+        self.side_order.insert(0, side);
+        self.side_wanted = true;
+    }
+
+    /// Show a panel, or hide it if it can be seen. One that is open but had to
+    /// give way is brought back.
+    fn toggle_side(&mut self, side: Side, settings: &mut Settings) {
+        let show = !self.shown.contains(&side);
+        match side {
+            Side::Outline => settings.show_outline = show,
+            Side::Palette => settings.show_widgets = show,
+            Side::Talk => settings.chat_open = show,
+        }
+        if show {
+            self.bring_forward(side);
+        }
     }
 
     /// Carry a widget from the palette to the page and drop it there.
@@ -630,15 +757,92 @@ impl Editor {
 
     fn title_bar(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
         let p = pal(ui);
+        let talk = self.shown.contains(&Side::Talk);
+        let open_comments =
+            self.comments.iter().filter(|c| !c.resolved && Some(&c.target) == self.page.as_ref()).count();
+        let share = match &self.session {
+            Some(s) if s.is_host => t("Sharing…"),
+            Some(_) => t("Connected"),
+            None => t("Share"),
+        };
+        let item = |command, icon, name: &str, tip| BarItem {
+            command,
+            icon,
+            name: name.to_owned(),
+            count: 0,
+            tip,
+            selected: false,
+        };
+        // From the right end of the bar to the left.
+        let mut items = vec![
+            item(Command::Settings, icons::GEAR, t("Settings"), t("Settings")),
+            BarItem {
+                count: open_comments,
+                selected: talk && self.side_tab == SideTab::Comments,
+                ..item(Command::Comments, icons::NOTE_PENCIL, t("Comments"), t("Comments kept with this page"))
+            },
+            BarItem {
+                selected: self.session.is_some(),
+                ..item(Command::Share, icons::SHARE_NETWORK, share, t("Invite others to work on this book with you"))
+            },
+            item(Command::AskClaude, icons::SPARKLE, t("Ask Claude"), t("Let Claude look at this book, and ask it about it")),
+            item(
+                Command::Versions,
+                icons::CLOCK_COUNTER_CLOCKWISE,
+                t("Versions"),
+                t("Save and restore versions of this book"),
+            ),
+            item(Command::CloseBook, icons::CARET_LEFT, t("Books"), t("Back to your books")),
+        ];
+        // Gives way in this order.
+        let mut order = vec![0, 4, 3, 1, 2, 5];
+        if self.session.is_some() {
+            items.push(BarItem {
+                count: self.unread,
+                selected: talk && self.side_tab == SideTab::Chat,
+                ..item(Command::Chat, icons::CHAT_CIRCLE_TEXT, t("Chat"), t("Talk with the people in this session"))
+            });
+            order.push(6);
+        }
+
+        let title = self.book.title();
+        let gap = ui.spacing().item_spacing.x;
+        let room = ui.available_width();
+        // Faces of the others; the rest of them become a number.
+        let faces = if room > 1000.0 { 8 } else if room > 700.0 { 4 } else { 1 };
+        let people = self.session.as_ref().map_or(0, |s| s.peers.len());
+        let mut fixed = 60.0 + 5.0 * gap; // margins, the book's icon and the separator
+        fixed += theme::text_width(ui, &title, 15.0).min(130.0);
+        fixed += 2.0 * (theme::bar_button_width(ui, icons::ARROW_U_UP_LEFT) + gap);
+        if self.session.is_some() {
+            fixed += 7.0 + gap + (people.min(faces) + 1) as f32 * (26.0 + gap) + if people > faces { 30.0 } else { 0.0 };
+        }
+        let parts: Vec<Part> = items
+            .iter()
+            .map(|item| Part {
+                full: theme::bar_button_width(ui, &item.label(Show::Full)),
+                small: theme::bar_button_width(ui, &item.label(Show::Small)),
+                menu: item.command != Command::CloseBook,
+            })
+            .collect();
+        let show = fit(&parts, &order, gap, theme::bar_button_width(ui, icons::DOTS_THREE), room - fixed);
+
+        let mut clicked = None;
+        let button = |ui: &mut Ui, i: usize| {
+            let item: &BarItem = &items[i];
+            if show[i] == Show::Menu {
+                return false;
+            }
+            theme::button_ex(ui, &item.label(show[i]), item.selected, vec2(0.0, 24.0)).on_hover_text(item.tip).clicked()
+        };
         Panel::top("ed-title").exact_size(38.0).frame(Frame::NONE).show_separator_line(false).show(
             ui,
             |ui| {
                 theme::title_band(ui);
                 ui.horizontal_centered(|ui| {
                     ui.add_space(8.0);
-                    if theme::bar_button(ui, &format!("{} {}", icons::CARET_LEFT, t("Books"))).on_hover_text(t("Back to your books")).clicked()
-                    {
-                        out.close = true;
+                    if button(ui, 5) {
+                        clicked = Some(items[5].command);
                     }
                     ui.add_space(8.0);
                     let icon = self.book.icon();
@@ -647,106 +851,35 @@ impl Editor {
                     theme::paint_book_icon(ui, spot, picture.as_ref(), p.title_text);
                     let resp = resp.on_hover_text(t("Choose an icon for this book"));
                     if resp.clicked() {
-                        self.pick_icon();
+                        clicked = Some(Command::BookIcon);
                     }
                     resp.context_menu(|ui| {
                         if ui.button(t("Choose icon…")).clicked() {
                             ui.close();
-                            self.pick_icon();
+                            clicked = Some(Command::BookIcon);
                         }
                         if !icon.is_empty() && ui.button(t("Remove icon")).clicked() {
                             ui.close();
                             self.book.set_icon(Vec::new());
                         }
                     });
-                    let title = self.book.title();
-                    let label = Label::new(
-                        RichText::new(title.as_str()).size(15.0).strong().color(p.title_text),
-                    )
-                    .sense(Sense::click());
-                    if ui.add(label).on_hover_text(t("Click to rename this book")).clicked() {
-                        out.dialog = Some(Dialog::Prompt {
-                            title: t("Rename book").to_owned(),
-                            label: t("Title").to_owned(),
-                            text: title,
-                            action: PromptAction::RenameOpenBook,
-                            focus: true,
-                        });
-                    }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(8.0);
-                        if theme::bar_button(ui, &format!("{} {}", icons::GEAR, t("Settings"))).clicked() {
-                            out.dialog = Some(Dialog::Settings(Box::new(SettingsDialog::new(settings))));
-                        }
-                        let chat_label = if self.unread > 0 {
-                            format!("{} {} ({})", icons::CHAT_CIRCLE_TEXT, t("Chat"), self.unread)
-                        } else {
-                            format!("{} {}", icons::CHAT_CIRCLE_TEXT, t("Chat"))
-                        };
-                        let chat_shown = settings.chat_open && self.side_tab == SideTab::Chat;
-                        if self.session.is_some()
-                            && theme::button_ex(ui, &chat_label, chat_shown, vec2(0.0, 24.0))
-                                .on_hover_text(t("Talk with the people in this session"))
-                                .clicked()
-                        {
-                            self.side_tab = SideTab::Chat;
-                            settings.chat_open = !chat_shown;
-                            out.settings_changed = true;
-                        }
-                        let open = self
-                            .comments
-                            .iter()
-                            .filter(|c| !c.resolved && Some(&c.target) == self.page.as_ref())
-                            .count();
-                        let comments_label = if open > 0 {
-                            format!("{} {} ({open})", icons::NOTE_PENCIL, t("Comments"))
-                        } else {
-                            format!("{} {}", icons::NOTE_PENCIL, t("Comments"))
-                        };
-                        let comments_shown = settings.chat_open && self.side_tab == SideTab::Comments;
-                        if theme::button_ex(ui, &comments_label, comments_shown, vec2(0.0, 24.0))
-                            .on_hover_text(t("Comments kept with this page"))
-                            .clicked()
-                        {
-                            self.side_tab = SideTab::Comments;
-                            self.comment_section = None;
-                            settings.chat_open = !comments_shown;
-                            out.settings_changed = true;
-                        }
-                        let share = match &self.session {
-                            Some(s) if s.is_host => t("Sharing…"),
-                            Some(_) => t("Connected"),
-                            None => t("Share"),
-                        };
-                        let share = format!("{} {share}", icons::SHARE_NETWORK);
-                        if theme::button_ex(ui, &share, self.session.is_some(), vec2(0.0, 24.0))
-                            .on_hover_text(t("Invite others to work on this book with you"))
-                            .clicked()
-                        {
-                            out.dialog = Some(Dialog::Share { password: String::new() });
-                        }
-                        if theme::bar_button(ui, &format!("{} {}", icons::SPARKLE, t("Ask Claude")))
-                            .on_hover_text(t("Let Claude look at this book, and ask it about it"))
-                            .clicked()
-                        {
-                            out.dialog = Some(Dialog::Claude {
-                                status: crate::assistants::status(),
-                                outcome: None,
-                                copied: false,
+                        if show.contains(&Show::Menu) {
+                            let more = theme::bar_button(ui, icons::DOTS_THREE).on_hover_text(t("More"));
+                            egui::Popup::menu(&more).show(|ui| {
+                                for (item, _) in items.iter().zip(&show).filter(|(_, show)| **show == Show::Menu) {
+                                    if ui.button(item.label(Show::Full)).clicked() {
+                                        clicked = Some(item.command);
+                                    }
+                                }
                             });
                         }
-                        if theme::bar_button(ui, &format!("{} {}", icons::DOWNLOAD_SIMPLE, t("Save as…")))
-                            .on_hover_text(t("Save as text or as a picture"))
-                            .clicked()
-                        {
-                            out.dialog = Some(Dialog::Export { scope: 0, built: None, text: String::new() });
-                        }
-                        if theme::bar_button(ui, &format!("{} {}", icons::CLOCK_COUNTER_CLOCKWISE, t("Versions")))
-                            .on_hover_text(t("Save and restore versions of this book"))
-                            .clicked()
-                        {
-                            out.dialog = Some(Dialog::Versions { name: String::new() });
+                        for i in [0, 6, 1, 2, 3, 4] {
+                            if i < items.len() && button(ui, i) {
+                                clicked = Some(items[i].command);
+                            }
                         }
                         theme::bar_separator(ui);
                         let redo = ui
@@ -755,7 +888,7 @@ impl Editor {
                             })
                             .inner;
                         if redo.clicked() {
-                            self.book.redo();
+                            clicked = Some(Command::Redo);
                         }
                         let undo = ui
                             .add_enabled_ui(self.book.can_undo(), |ui| {
@@ -763,11 +896,17 @@ impl Editor {
                             })
                             .inner;
                         if undo.clicked() {
-                            self.book.undo();
+                            clicked = Some(Command::Undo);
                         }
                         if let Some(session) = &self.session {
                             theme::bar_separator(ui);
-                            for peer in session.peers.values() {
+                            if people > faces {
+                                let names: Vec<&str> =
+                                    session.peers.values().skip(faces).map(|peer| peer.name.as_str()).collect();
+                                let rest = RichText::new(format!("+{}", people - faces)).color(p.title_text);
+                                ui.label(rest).on_hover_text(names.join("\n"));
+                            }
+                            for peer in session.peers.values().take(faces) {
                                 let pic = self.avatars.get(ui.ctx(), &peer.avatar);
                                 let color = rgb3(peer.color);
                                 theme::avatar(ui, 26.0, &peer.name, color, pic.as_ref(), &peer.name);
@@ -776,10 +915,22 @@ impl Editor {
                             let me = settings.color32();
                             theme::avatar(ui, 26.0, &settings.name, me, pic.as_ref(), t("You"));
                         }
+                        // The title gets what is left, and is cut short to fit.
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            let text = RichText::new(title.as_str()).size(15.0).strong().color(p.title_text);
+                            let label = Label::new(text).truncate().sense(Sense::click());
+                            if ui.add(label).on_hover_text(t("Click to rename this book")).clicked() {
+                                clicked = Some(Command::RenameBook);
+                            }
+                        });
                     });
                 });
             },
         );
+        if let Some(command) = clicked {
+            let ctx = ui.ctx().clone();
+            self.run(&ctx, command, settings, out);
+        }
     }
 
     // ------------------------------------------------------------- tool bar
@@ -792,6 +943,7 @@ impl Editor {
         out: &mut EditorOut,
         fill: bool,
         shown: &ShownStyle,
+        small: bool,
     ) {
         let p = pal(ui);
         let page = self.page.clone();
@@ -805,7 +957,8 @@ impl Editor {
         let swatch_tip = if fill { t("Fill colour") } else { tip };
         let popup_id = ui.scope_id().with(("colours", fill));
         let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
-        let button = theme::color_button(ui, icon, name, current.map(sample), open).on_hover_text(tip);
+        let label = color_label(icon, name, small);
+        let button = theme::color_button(ui, &label, current.map(sample), open).on_hover_text(tip);
 
         let mut style = None;
         let popup = egui::Popup::from_toggle_button_response(&button)
@@ -913,8 +1066,44 @@ impl Editor {
         }
     }
 
+    /// How much of the tool bar has to be folded up to fit into `room`, from 0
+    /// for nothing to 7 for everything that can be.
+    fn tool_bar_level(&self, ui: &Ui, room: f32) -> u8 {
+        const TOOL: f32 = 32.0;
+        const LINE: f32 = 9.0;
+        let button = |label: &str| theme::bar_button_width(ui, label) + 2.0;
+        let colors = |small| {
+            theme::color_button_width(ui, &color_label(icons::PENCIL_LINE, t("Line"), small))
+                + theme::color_button_width(ui, &color_label(icons::DROP, t("Fill"), small))
+                + 8.0
+        };
+        let widgets = format!("{} {}", icons::SQUARES_FOUR, t("Widgets"));
+        let folded = button(&folded_label(icons::RECTANGLE));
+        let zoom = theme::bar_button_width(ui, icons::MAGNIFYING_GLASS_PLUS) + 4.0;
+        let width = |level: u8| {
+            // The margins, the outline's button and the five basic tools.
+            let mut width = 20.0 + 6.0 * TOOL + 5.0 * LINE;
+            width += if level < 5 { Tool::SHAPES.len() as f32 * TOOL } else { folded };
+            if level < 7 {
+                width += TOOL + LINE + button(if level < 1 { &widgets } else { icons::SQUARES_FOUR });
+            }
+            width += colors(level >= 2);
+            width += if level < 3 { WIDTHS.len() as f32 * TOOL } else { folded };
+            if level < 6 {
+                width += 24.0 + 56.0;
+            }
+            if level < 4 {
+                width += 2.0 * zoom;
+            }
+            width
+        };
+        (0..7).find(|level| width(*level) <= room).unwrap_or(7)
+    }
+
     fn tool_bar(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
         let page = self.page.clone();
+        let level = self.tool_bar_level(ui, ui.available_width());
+        let mut clicked = None;
         Panel::top("ed-tools").exact_size(38.0).frame(Frame::NONE).show_separator_line(false).show(
             ui,
             |ui| {
@@ -922,11 +1111,14 @@ impl Editor {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
                     ui.add_space(8.0);
-                    let groups: [&[Tool]; 2] = [&Tool::BASIC, &Tool::SHAPES];
-                    for (i, group) in groups.into_iter().enumerate() {
-                        if i > 0 {
-                            theme::bar_separator(ui);
-                        }
+                    let outline = self.shown.contains(&Side::Outline);
+                    let tip = t("Show or hide the contents");
+                    if theme::icon_tool_button(ui, 30.0, outline, tip, icons::SIDEBAR_SIMPLE, None).clicked() {
+                        clicked = Some(Command::Outline);
+                    }
+                    let groups: [&[Tool]; 2] = [&Tool::BASIC, if level < 5 { &Tool::SHAPES } else { &[] }];
+                    for group in groups {
+                        theme::bar_separator(ui);
                         for &tool in group {
                             let selected = self.canvas.tool == tool;
                             let key = settings.key_label(crate::keys::Action::Tool(tool));
@@ -938,78 +1130,129 @@ impl Editor {
                             }
                         }
                     }
-                    let picture =
-                        theme::icon_tool_button(ui, 30.0, false, t("Insert a picture"), icons::IMAGE, None);
-
-                    theme::bar_separator(ui);
-                    let label = format!("{} {}", icons::SQUARES_FOUR, t("Widgets"));
-                    if theme::button_ex(ui, &label, settings.show_widgets, vec2(0.0, 24.0))
-                        .on_hover_text(t("Show or hide the palette of interface widgets"))
-                        .clicked()
-                    {
-                        settings.show_widgets = !settings.show_widgets;
-                        out.settings_changed = true;
+                    if level >= 5 {
+                        // One button for all shapes, showing the one in use.
+                        let current = Tool::SHAPES.into_iter().find(|tool| *tool == self.canvas.tool);
+                        let label = folded_label(current.unwrap_or(Tool::Rect).icon());
+                        let button = theme::button_ex(ui, &label, current.is_some(), vec2(0.0, 24.0))
+                            .on_hover_text(t("Shapes and lines"));
+                        egui::Popup::menu(&button).show(|ui| {
+                            for tool in Tool::SHAPES {
+                                let action = crate::keys::Action::Tool(tool);
+                                let entry = egui::Button::new(format!("{}  {}", tool.icon(), action.name()))
+                                    .selected(self.canvas.tool == tool)
+                                    .shortcut_text(settings.key_label(action).unwrap_or_default());
+                                if ui.add(entry).clicked() {
+                                    self.canvas.tool = tool;
+                                }
+                            }
+                            if level >= 7 {
+                                ui.separator();
+                                if ui.button(format!("{}  {}", icons::IMAGE, t("Insert a picture"))).clicked() {
+                                    clicked = Some(Command::InsertPicture);
+                                }
+                                if ui.button(format!("{}  {}", icons::SQUARES_FOUR, t("Widgets"))).clicked() {
+                                    clicked = Some(Command::Widgets);
+                                }
+                            }
+                        });
                     }
-                    if picture.clicked() {
-                        self.pick_image();
+                    if level < 7 {
+                        if theme::icon_tool_button(ui, 30.0, false, t("Insert a picture"), icons::IMAGE, None).clicked()
+                        {
+                            clicked = Some(Command::InsertPicture);
+                        }
+                        theme::bar_separator(ui);
+                        let label = if level < 1 {
+                            format!("{} {}", icons::SQUARES_FOUR, t("Widgets"))
+                        } else {
+                            icons::SQUARES_FOUR.to_owned()
+                        };
+                        if theme::button_ex(ui, &label, self.shown.contains(&Side::Palette), vec2(0.0, 24.0))
+                            .on_hover_text(t("Show or hide the palette of interface widgets"))
+                            .clicked()
+                        {
+                            clicked = Some(Command::Widgets);
+                        }
                     }
 
                     theme::bar_separator(ui);
                     let shown = self.canvas.shown_style();
-                    self.color_menu(ui, settings, out, false, &shown);
+                    self.color_menu(ui, settings, out, false, &shown, level >= 2);
                     ui.add_space(4.0);
-                    self.color_menu(ui, settings, out, true, &shown);
+                    self.color_menu(ui, settings, out, true, &shown, level >= 2);
                     theme::bar_separator(ui);
-                    for (i, w) in WIDTHS.into_iter().enumerate() {
-                        let selected = shown.width == w;
-                        let icon = |painter: &egui::Painter, rect: egui::Rect, color: Color32| {
-                            painter.line_segment(
-                                [rect.left_center(), rect.right_center()],
-                                Stroke::new(1.0 + i as f32 * 1.5, color),
-                            );
-                        };
-                        if theme::tool_button(ui, 30.0, selected, t("Line thickness"), icon).clicked() {
-                            self.canvas.set_style(&mut self.book, page.as_deref(), Style::Width(w));
+                    let mut thickness = None;
+                    let mut widths = |ui: &mut Ui| {
+                        for (i, w) in WIDTHS.into_iter().enumerate() {
+                            let selected = shown.width == w;
+                            let icon = |painter: &egui::Painter, rect: egui::Rect, color: Color32| {
+                                painter.line_segment(
+                                    [rect.left_center(), rect.right_center()],
+                                    Stroke::new(1.0 + i as f32 * 1.5, color),
+                                );
+                            };
+                            if theme::tool_button(ui, 30.0, selected, t("Line thickness"), icon).clicked() {
+                                thickness = Some(w);
+                            }
                         }
+                    };
+                    if level < 3 {
+                        widths(ui);
+                    } else {
+                        let button =
+                            theme::bar_button(ui, &folded_label(icons::EQUALS)).on_hover_text(t("Line thickness"));
+                        egui::Popup::menu(&button).show(|ui| {
+                            ui.horizontal(|ui| widths(ui));
+                        });
+                    }
+                    if let Some(w) = thickness {
+                        self.canvas.set_style(&mut self.book, page.as_deref(), Style::Width(w));
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(8.0);
-                        if theme::bar_button(ui, icons::MAGNIFYING_GLASS_PLUS).on_hover_text(t("Zoom in")).clicked() {
-                            self.canvas.zoom_by(1.25);
+                        if level < 4
+                            && theme::bar_button(ui, icons::MAGNIFYING_GLASS_PLUS).on_hover_text(t("Zoom in")).clicked()
+                        {
+                            clicked = Some(Command::ZoomIn);
                         }
                         let percent = format!("{:.0}%", self.canvas.zoom * 100.0);
-                        if theme::button_ex(ui, &percent, false, vec2(52.0, 24.0))
-                            .on_hover_text(t("Reset the view"))
-                            .clicked()
+                        if level < 6
+                            && theme::button_ex(ui, &percent, false, vec2(52.0, 24.0))
+                                .on_hover_text(t("Reset the view"))
+                                .clicked()
                         {
-                            self.canvas.reset_view();
+                            clicked = Some(Command::ResetView);
                         }
-                        if theme::bar_button(ui, icons::MAGNIFYING_GLASS_MINUS).on_hover_text(t("Zoom out")).clicked() {
-                            self.canvas.zoom_by(0.8);
+                        if level < 4
+                            && theme::bar_button(ui, icons::MAGNIFYING_GLASS_MINUS).on_hover_text(t("Zoom out")).clicked()
+                        {
+                            clicked = Some(Command::ZoomOut);
                         }
                     });
                 });
             },
         );
+        if let Some(command) = clicked {
+            let ctx = ui.ctx().clone();
+            self.run(&ctx, command, settings, out);
+        }
     }
 
-    fn pick_icon(&mut self) {
-        match theme::pick_square_picture() {
+    /// Use the pictures that were chosen in a file picker.
+    fn take_pictures(&mut self) {
+        match self.icon_picker.take() {
             Some(Ok(png)) => self.book.set_icon(png),
             Some(Err(e)) => self.notice = Some(tf("That picture could not be used: {e}", &[("e", &e)])),
             None => {}
         }
-    }
-
-    fn pick_image(&mut self) {
+        // Onto the page shown now, which may be another one than when the
+        // picker was opened. Without any page the picture waits for one.
         let Some(page) = self.page.clone() else { return };
-        let picked = rfd::FileDialog::new()
-            .add_filter(t("Pictures"), &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-            .pick_file();
-        let Some(path) = picked else { return };
-        let result = std::fs::read(&path).map_err(anyhow::Error::from).and_then(|bytes| {
+        let Some(file) = self.image_picker.take() else { return };
+        let result = file.map_err(anyhow::Error::from).and_then(|bytes| {
             let at = self.canvas.view_center();
             self.canvas.insert_image(&mut self.book, &page, bytes, at)
         });
@@ -1044,18 +1287,24 @@ impl Editor {
                         }
                         None => t("Not shared").to_owned(),
                     };
-                    ui.label(RichText::new(share).size(12.0).color(p.text_weak));
-                    if let Some(notice) = &self.notice {
-                        theme::bar_separator(ui);
-                        ui.label(RichText::new(notice.as_str()).size(12.0).color(p.text));
-                        if ui.small_button(t("Dismiss")).clicked() {
-                            self.notice = None;
-                        }
-                    }
+                    // From the right, so that a long notice is cut short
+                    // instead of running into the rest.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(8.0);
                         let saved = if self.book.dirty { t("Saving…") } else { t("All changes saved") };
                         ui.label(RichText::new(saved).size(12.0).color(p.text_weak));
+                        let notice = self.notice.clone();
+                        if notice.is_some() && ui.small_button(t("Dismiss")).clicked() {
+                            self.notice = None;
+                        }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(Label::new(RichText::new(share).size(12.0).color(p.text_weak)).truncate());
+                            if let Some(notice) = notice {
+                                theme::bar_separator(ui);
+                                let text = RichText::new(notice).size(12.0).color(p.text);
+                                ui.add(Label::new(text).truncate());
+                            }
+                        });
                     });
                 });
             },
@@ -1073,9 +1322,10 @@ impl Editor {
         let p = pal(ui);
         let mut action = None;
         let frame = Frame::new().fill(p.panel).inner_margin(Margin::same(4));
-        Panel::left("ed-outline")
+        let most = self.widest(ui, &[Side::Palette, Side::Talk]).clamp(150.0, 380.0);
+        let panel = Panel::left("ed-outline")
             .default_size(210.0)
-            .size_range(150.0..=380.0)
+            .size_range(150.0..=most)
             .resizable(true)
             .frame(frame)
             .show(ui, |ui| {
@@ -1086,6 +1336,11 @@ impl Editor {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button(t("+ Section")).clicked() {
                             action = Some(OutlineAction::AddChapter(String::new()));
+                        }
+                        let keys = ui.ctx().format_shortcut(&commands::FIND_PLACE);
+                        let tip = format!("{} ({keys})", t("Go to page"));
+                        if ui.small_button(icons::MAGNIFYING_GLASS).on_hover_text(tip).clicked() {
+                            out.find = true;
                         }
                     });
                 });
@@ -1114,13 +1369,7 @@ impl Editor {
                             self.open_comments = true;
                         }
                         if row.double_clicked() {
-                            out.dialog = Some(Dialog::Prompt {
-                                title: t("Rename section").to_owned(),
-                                label: t("Name").to_owned(),
-                                text: chapter.title.clone(),
-                                action: PromptAction::RenameChapter(chapter.id.clone()),
-                                focus: true,
-                            });
+                            out.dialog = Some(rename_section_dialog(chapter));
                         } else if row.clicked() {
                             if open {
                                 self.collapsed.insert(chapter.id.clone());
@@ -1143,13 +1392,7 @@ impl Editor {
                                 ui.close();
                             }
                             if ui.button(t("Rename…")).clicked() {
-                                out.dialog = Some(Dialog::Prompt {
-                                    title: t("Rename section").to_owned(),
-                                    label: t("Name").to_owned(),
-                                    text: chapter.title.clone(),
-                                    action: PromptAction::RenameChapter(chapter.id.clone()),
-                                    focus: true,
-                                });
+                                out.dialog = Some(rename_section_dialog(chapter));
                                 ui.close();
                             }
                             if ui.button(t("Move up")).clicked() {
@@ -1178,24 +1421,7 @@ impl Editor {
                             });
                             ui.separator();
                             if ui.button(t("Delete section…")).clicked() {
-                                let inside = branch(outline, &chapter.id);
-                                let pages: usize = inside.iter().map(|c| c.pages.len()).sum();
-                                let title = &chapter.title;
-                                let message = match inside.len() - 1 {
-                                    0 => tf(
-                                        "Delete \"{title}\" and its pages ({pages})?",
-                                        &[("title", title), ("pages", &pages)],
-                                    ),
-                                    n => tf(
-                                        "Delete \"{title}\", its subsections ({n}) and all their pages ({pages})?",
-                                        &[("title", title), ("n", &n), ("pages", &pages)],
-                                    ),
-                                };
-                                out.dialog = Some(Dialog::Confirm {
-                                    title: t("Delete section").to_owned(),
-                                    message,
-                                    action: ConfirmAction::DeleteChapter(chapter.id.clone()),
-                                });
+                                out.dialog = Some(delete_section_dialog(outline, chapter));
                                 ui.close();
                             }
                         });
@@ -1224,25 +1450,13 @@ impl Editor {
                                 }
                             }
                             if row.double_clicked() {
-                                out.dialog = Some(Dialog::Prompt {
-                                    title: t("Rename page").to_owned(),
-                                    label: t("Title").to_owned(),
-                                    text: page.title.clone(),
-                                    action: PromptAction::RenamePage(page.id.clone()),
-                                    focus: true,
-                                });
+                                out.dialog = Some(rename_page_dialog(page));
                             } else if row.clicked() {
                                 action = Some(OutlineAction::Select(page.id.clone()));
                             }
                             row.context_menu(|ui| {
                                 if ui.button(t("Rename…")).clicked() {
-                                    out.dialog = Some(Dialog::Prompt {
-                                        title: t("Rename page").to_owned(),
-                                        label: t("Title").to_owned(),
-                                        text: page.title.clone(),
-                                        action: PromptAction::RenamePage(page.id.clone()),
-                                        focus: true,
-                                    });
+                                    out.dialog = Some(rename_page_dialog(page));
                                     ui.close();
                                 }
                                 if ui.button(t("Comments")).clicked() {
@@ -1268,11 +1482,7 @@ impl Editor {
                                 });
                                 ui.separator();
                                 if ui.button(t("Delete page…")).clicked() {
-                                    out.dialog = Some(Dialog::Confirm {
-                                        title: t("Delete page").to_owned(),
-                                        message: tf("Delete the page \"{title}\"?", &[("title", &page.title)]),
-                                        action: ConfirmAction::DeletePage(page.id.clone()),
-                                    });
+                                    out.dialog = Some(delete_page_dialog(page));
                                     ui.close();
                                 }
                             });
@@ -1295,36 +1505,15 @@ impl Editor {
                 });
             });
 
+        self.side_widths[Side::Outline as usize] = panel.response.rect.width();
+
         // Going to a page brings its own comments back into the panel.
         if matches!(action, Some(OutlineAction::Select(_))) {
             self.comment_section = None;
         }
         match action {
-            Some(OutlineAction::AddChapter(parent)) => {
-                let n = outline.iter().filter(|c| c.parent == parent).count() + 1;
-                let (title, word) = if parent.is_empty() {
-                    (t("New section"), t("Section"))
-                } else {
-                    (t("New subsection"), t("Subsection"))
-                };
-                out.dialog = Some(Dialog::Prompt {
-                    title: title.to_owned(),
-                    label: t("Name").to_owned(),
-                    text: format!("{word} {n}"),
-                    action: PromptAction::NewChapter(parent),
-                    focus: true,
-                });
-            }
-            Some(OutlineAction::AddPage(chapter)) => {
-                let n = outline.iter().find(|c| c.id == chapter).map_or(0, |c| c.pages.len());
-                out.dialog = Some(Dialog::Prompt {
-                    title: t("New page").to_owned(),
-                    label: t("Title").to_owned(),
-                    text: tf("Page {n}", &[("n", &(n + 1))]),
-                    action: PromptAction::NewPage(chapter),
-                    focus: true,
-                });
-            }
+            Some(OutlineAction::AddChapter(parent)) => out.dialog = Some(new_section_dialog(outline, parent)),
+            Some(OutlineAction::AddPage(chapter)) => out.dialog = Some(new_page_dialog(outline, chapter)),
             Some(OutlineAction::Select(page)) => self.page = Some(page),
             Some(OutlineAction::MovePage(page, delta)) => self.book.move_page(&page, delta),
             Some(OutlineAction::MovePageTo(page, chapter)) => self.book.move_page_to(&page, &chapter),
@@ -1335,6 +1524,158 @@ impl Editor {
             }
             None => {}
         }
+    }
+
+    /// All pages for the finder: the ones looked at last come first, and the
+    /// current one last, so that Enter alone goes back to the page before.
+    pub fn page_entries(&self) -> Vec<Entry<String>> {
+        let outline = self.book.outline();
+        let mut entries = Vec::new();
+        // The names of the sections around the current one.
+        let mut trail: Vec<&str> = Vec::new();
+        for section in &outline {
+            trail.truncate(section.depth);
+            trail.push(&section.title);
+            for page in &section.pages {
+                entries.push(Entry {
+                    icon: icons::FILE,
+                    name: page.title.clone(),
+                    place: trail.join(" / "),
+                    keys: String::new(),
+                    value: page.id.clone(),
+                });
+            }
+        }
+        entries.sort_by_key(|entry| {
+            if Some(&entry.value) == self.page.as_ref() {
+                return (1, 0);
+            }
+            (0, self.recent.iter().position(|id| id == &entry.value).unwrap_or(usize::MAX))
+        });
+        entries
+    }
+
+    /// Go to a page and show where it is in the outline.
+    pub fn go_to(&mut self, page: &str) {
+        let outline = self.book.outline();
+        let mut section = outline.iter().find(|c| c.pages.iter().any(|p| p.id == page));
+        if section.is_none() {
+            return;
+        }
+        while let Some(open) = section {
+            self.collapsed.remove(&open.id);
+            section = outline.iter().find(|c| c.id == open.parent);
+        }
+        self.page = Some(page.to_owned());
+        self.comment_section = None;
+    }
+
+    /// The actions that can be done right now.
+    pub fn commands(&self) -> Vec<Command> {
+        use Command::*;
+        let outline = self.book.outline();
+        let has_page = self.page.is_some();
+        let selected = has_page && !self.canvas.selection.is_empty();
+        let tools = crate::keys::Action::all().filter(|a| *a != crate::keys::Action::Delete).map(Key);
+        let some = |on: bool, commands: &[Command]| if on { commands.to_vec() } else { Vec::new() };
+        let mut list = vec![FindPlace];
+        list.extend(some(!outline.is_empty(), &[NewPage]));
+        list.extend(some(has_page, &[RenamePage, MovePageUp, MovePageDown, DeletePage]));
+        list.push(NewSection);
+        list.extend(some(has_page, &[NewSubsection, RenameSection, DeleteSection, InsertPicture]));
+        list.extend(some(self.book.can_undo(), &[Undo]));
+        list.extend(some(self.book.can_redo(), &[Redo]));
+        list.extend(some(has_page, &[SelectAll]));
+        list.extend(some(selected, &[Duplicate, DeleteSelection]));
+        list.extend([ZoomIn, ZoomOut, ResetView, Comments]);
+        list.extend(some(self.session.is_some(), &[Chat]));
+        list.extend([Share, AskClaude, Versions, RenameBook, BookIcon, Outline, Widgets, Grid, Minimap]);
+        list.extend([LightOrDark, Settings, CloseBook]);
+        list.extend(tools);
+        list
+    }
+
+    /// Do one of [`Self::commands`]. Those that need no book are the app's.
+    pub fn run(&mut self, ctx: &egui::Context, command: Command, settings: &mut Settings, out: &mut EditorOut) {
+        let outline = self.book.outline();
+        let page_id = self.page.clone();
+        let is_current = |page: &&PageInfo| Some(&page.id) == page_id.as_ref();
+        let section = outline.iter().find(|c| c.pages.iter().any(|p| is_current(&p)));
+        let page = section.and_then(|c| c.pages.iter().find(is_current));
+        match command {
+            Command::NewPage => {
+                out.dialog = section.or(outline.first()).map(|c| new_page_dialog(&outline, c.id.clone()));
+            }
+            Command::RenamePage => out.dialog = page.map(rename_page_dialog),
+            Command::DeletePage => out.dialog = page.map(delete_page_dialog),
+            Command::MovePageUp | Command::MovePageDown => {
+                if let Some(page) = page {
+                    self.book.move_page(&page.id, if command == Command::MovePageUp { -1 } else { 1 });
+                }
+            }
+            Command::NewSection => out.dialog = Some(new_section_dialog(&outline, String::new())),
+            Command::NewSubsection => out.dialog = section.map(|c| new_section_dialog(&outline, c.id.clone())),
+            Command::RenameSection => out.dialog = section.map(rename_section_dialog),
+            Command::DeleteSection => out.dialog = section.map(|c| delete_section_dialog(&outline, c)),
+            Command::RenameBook => out.dialog = Some(rename_book_dialog(self.book.title())),
+            Command::BookIcon => self.icon_picker.open_picture(ctx, |file| theme::square_picture(&file)),
+            Command::InsertPicture => self.image_picker.open_picture(ctx, std::fs::read),
+            Command::Undo => {
+                self.book.undo();
+            }
+            Command::Redo => {
+                self.book.redo();
+            }
+            Command::SelectAll => self.canvas.select_all(),
+            Command::Duplicate => {
+                if let Some(page) = page {
+                    self.canvas.duplicate_selection(&mut self.book, &page.id);
+                }
+            }
+            Command::DeleteSelection => {
+                if let Some(page) = page {
+                    self.canvas.delete_selection(&mut self.book, &page.id);
+                }
+            }
+            Command::ZoomIn => self.canvas.zoom_by(1.25),
+            Command::ZoomOut => self.canvas.zoom_by(0.8),
+            Command::ResetView => self.canvas.reset_view(),
+            Command::Outline => self.toggle_side(Side::Outline, settings),
+            Command::Widgets => self.toggle_side(Side::Palette, settings),
+            Command::Grid => settings.show_grid = !settings.show_grid,
+            Command::Minimap => settings.show_minimap = !settings.show_minimap,
+            Command::Comments | Command::Chat => {
+                let tab = if command == Command::Chat { SideTab::Chat } else { SideTab::Comments };
+                if self.side_tab == tab || !self.shown.contains(&Side::Talk) {
+                    self.toggle_side(Side::Talk, settings);
+                }
+                self.side_tab = tab;
+                self.comment_section = None;
+            }
+            Command::Share => out.dialog = Some(Dialog::Share { password: String::new() }),
+            Command::AskClaude => {
+                out.dialog = Some(Dialog::Claude(Box::new(crate::connections::Connections::new())));
+            }
+            Command::Versions => out.dialog = Some(Dialog::Versions { name: String::new() }),
+            Command::Settings => out.dialog = Some(Dialog::Settings(Box::new(SettingsDialog::new(settings)))),
+            Command::CloseBook => out.close = true,
+            Command::Key(crate::keys::Action::Tool(tool)) => self.canvas.tool = tool,
+            Command::Key(crate::keys::Action::Delete)
+            | Command::FindPlace
+            | Command::LightOrDark
+            | Command::NewBook
+            | Command::NewFolder
+            | Command::JoinBook => {}
+        }
+        out.settings_changed |= matches!(
+            command,
+            Command::Outline
+                | Command::Widgets
+                | Command::Grid
+                | Command::Minimap
+                | Command::Comments
+                | Command::Chat
+        );
     }
 
     /// Add a section, with a first page to write on, and go to it.
@@ -1483,9 +1824,10 @@ impl Editor {
     fn chat_panel(&mut self, ui: &mut Ui, settings: &mut Settings, out: &mut EditorOut) {
         let p = pal(ui);
         let frame = Frame::new().fill(p.panel);
-        Panel::right("ed-chat")
+        let most = self.widest(ui, &[]).clamp(200.0, 440.0);
+        let panel = Panel::right("ed-chat")
             .default_size(260.0)
-            .size_range(200.0..=440.0)
+            .size_range(200.0..=most)
             .resizable(true)
             .frame(frame)
             .show(ui, |ui| {
@@ -1714,12 +2056,81 @@ impl Editor {
                     },
                 );
             });
+        self.side_widths[Side::Talk as usize] = panel.response.rect.width();
     }
 }
 
 /// A section's name in a menu, set in to show how deep it is.
 fn nested_name(chapter: &Chapter) -> String {
     format!("{}{}  {}", "    ".repeat(chapter.depth), icons::FOLDER_SIMPLE, chapter.title)
+}
+
+/// The label of the Line or Fill button.
+fn color_label(icon: &str, name: &str, small: bool) -> String {
+    if small { icon.to_owned() } else { format!("{icon} {name}") }
+}
+
+/// The label of a button that stands for several that did not fit.
+fn folded_label(icon: &str) -> String {
+    format!("{icon} {}", icons::CARET_DOWN)
+}
+
+fn prompt(title: &str, label: &str, text: String, action: PromptAction) -> Dialog {
+    Dialog::Prompt { title: title.to_owned(), label: label.to_owned(), text, action, focus: true }
+}
+
+fn rename_book_dialog(title: String) -> Dialog {
+    prompt(t("Rename book"), t("Title"), title, PromptAction::RenameOpenBook)
+}
+
+fn rename_page_dialog(page: &PageInfo) -> Dialog {
+    prompt(t("Rename page"), t("Title"), page.title.clone(), PromptAction::RenamePage(page.id.clone()))
+}
+
+fn rename_section_dialog(section: &Chapter) -> Dialog {
+    prompt(t("Rename section"), t("Name"), section.title.clone(), PromptAction::RenameChapter(section.id.clone()))
+}
+
+/// A new section inside `parent`, or at the top.
+fn new_section_dialog(outline: &[Chapter], parent: String) -> Dialog {
+    let n = outline.iter().filter(|c| c.parent == parent).count() + 1;
+    let (title, word) = if parent.is_empty() {
+        (t("New section"), t("Section"))
+    } else {
+        (t("New subsection"), t("Subsection"))
+    };
+    prompt(title, t("Name"), format!("{word} {n}"), PromptAction::NewChapter(parent))
+}
+
+fn new_page_dialog(outline: &[Chapter], section: String) -> Dialog {
+    let n = outline.iter().find(|c| c.id == section).map_or(0, |c| c.pages.len());
+    prompt(t("New page"), t("Title"), tf("Page {n}", &[("n", &(n + 1))]), PromptAction::NewPage(section))
+}
+
+fn delete_page_dialog(page: &PageInfo) -> Dialog {
+    Dialog::Confirm {
+        title: t("Delete page").to_owned(),
+        message: tf("Delete the page \"{title}\"?", &[("title", &page.title)]),
+        action: ConfirmAction::DeletePage(page.id.clone()),
+    }
+}
+
+fn delete_section_dialog(outline: &[Chapter], section: &Chapter) -> Dialog {
+    let inside = branch(outline, &section.id);
+    let pages: usize = inside.iter().map(|c| c.pages.len()).sum();
+    let title = &section.title;
+    let message = match inside.len() - 1 {
+        0 => tf("Delete \"{title}\" and its pages ({pages})?", &[("title", title), ("pages", &pages)]),
+        n => tf(
+            "Delete \"{title}\", its subsections ({n}) and all their pages ({pages})?",
+            &[("title", title), ("n", &n), ("pages", &pages)],
+        ),
+    };
+    Dialog::Confirm {
+        title: t("Delete section").to_owned(),
+        message,
+        action: ConfirmAction::DeleteChapter(section.id.clone()),
+    }
 }
 
 /// Keep collaborator names readable on the dark panel.

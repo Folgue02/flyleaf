@@ -9,9 +9,9 @@ the other, with no account.
 Download it from [Releases](https://github.com/Folgue02/flyleaf/releases).
 
 - **Windows:** run `Flyleaf-<version>-setup.exe`.
-- **macOS:** open `Flyleaf-<version>.dmg` and drag Flyleaf to Applications. The
-  app is not notarized, so allow it the first time in System Settings >
-  Privacy & Security.
+- **macOS:** not every release has a macOS version. If there is one, open
+  `Flyleaf-<version>.dmg` and drag Flyleaf to Applications. The app is not
+  notarized, so allow it the first time in System Settings > Privacy & Security.
 - **Linux:** unpack `flyleaf-<version>-linux-x86_64.tar.gz` and run
   `./install.sh`. Use `./install.sh --uninstall` to remove it.
 
@@ -30,15 +30,24 @@ The scripts that make the installers are in `packaging/`.
 The project follows gitflow: `main` holds released versions, `develop` the work
 for the next one, and features go in `feature/*`.
 
-To release version 1.2.0:
+To release version 1.2.0, on Linux, with everything for it on `develop`:
 
-1. `git flow release start 1.2.0`
-2. Set `version = "1.2.0"` in `Cargo.toml`, run `cargo check` to update
-   `Cargo.lock`, and commit both.
-3. `git flow release publish 1.2.0`. GitHub builds the installers as a trial.
-4. `git flow release finish 1.2.0`
-5. `git push origin main develop v1.2.0`. The tag makes GitHub build the
-   installers again and publish them as a release.
+```sh
+packaging/release.sh 1.2.0
+```
+
+It sets the version, builds the Linux and Windows files on this computer, asks
+before publishing, and then tags the version and uploads the files with `gh`. The
+first lines of the script list what it needs. `packaging/release.sh --build-only`
+just builds.
+
+The macOS version has to be built on a Mac, and can be added to the release
+afterwards:
+
+```sh
+packaging/macos/build-dmg.sh --universal
+gh release upload v1.2.0 packaging/macos/out/Flyleaf-1.2.0.dmg
+```
 
 ## License
 
