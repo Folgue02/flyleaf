@@ -1527,6 +1527,19 @@ impl Canvas {
         self.commit(book, page);
     }
 
+    /// What is selected once a selection frame from `start` to `cur` is let
+    /// go. With Shift, it adds to what was selected.
+    fn caught(&self, start: Pos2, cur: Pos2, shift: bool) -> Vec<String> {
+        let area = Rect::from_two_pos(start, cur);
+        let mut ids = if shift { self.selection.clone() } else { Vec::new() };
+        for el in &self.elements {
+            if area.intersects(el.rect()) && !ids.contains(&el.id) {
+                ids.push(el.id.clone());
+            }
+        }
+        ids
+    }
+
     fn finish_drag(&mut self, painter: &Painter, book: &mut Book, page: &str, shift: bool) {
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::None => {}
@@ -1567,15 +1580,7 @@ impl Canvas {
                 self.commit(book, page);
             }
             Drag::Marquee { start, cur } => {
-                let area = Rect::from_two_pos(start, cur);
-                if !shift {
-                    self.selection.clear();
-                }
-                for el in &self.elements {
-                    if area.intersects(el.rect()) && !self.selection.contains(&el.id) {
-                        self.selection.push(el.id.clone());
-                    }
-                }
+                self.selection = self.caught(start, cur, shift);
             }
             Drag::Erase { any } => {
                 if any {
@@ -1996,12 +2001,18 @@ impl Canvas {
         }
 
         let editing_id = self.editing.as_ref().map(|e| e.id.clone());
+        // While a selection frame is drawn, what it would select shows already.
+        let caught = match &self.drag {
+            Drag::Marquee { start, cur } => Some(self.caught(*start, *cur, shift)),
+            _ => None,
+        };
+        let marked = caught.as_ref().unwrap_or(&self.selection);
         for el in &self.elements {
             // Somebody else is dragging this one: their live copy is painted below.
             if drafts.iter().any(|d| d.id == el.id) {
                 continue;
             }
-            let selected = self.selection.contains(&el.id);
+            let selected = marked.contains(&el.id);
             let shown: Cow<'_, Element> = match &self.drag {
                 Drag::Move { start, cur, ids, .. } if ids.contains(&el.id) => {
                     let mut moved = el.clone();
@@ -2030,7 +2041,7 @@ impl Canvas {
             paint_element(painter, view, &shown, p, skip_text, texture);
             // A formatted note grows while it is written: no frame until then.
             if selected && !(skip_text && el.kind == Kind::Doc) {
-                paint_selection(painter, view, &shown, p, self.selection.len() == 1);
+                paint_selection(painter, view, &shown, p, caught.is_none() && marked.len() == 1);
             }
         }
 
