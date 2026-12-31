@@ -57,6 +57,15 @@ impl ConfirmAction {
     }
 }
 
+/// Ways out of a book. While it is shared, they are asked about first.
+#[derive(Clone, Copy, PartialEq)]
+enum Leaving {
+    /// Back to the books.
+    Book,
+    /// By closing the window.
+    App,
+}
+
 pub enum Dialog {
     /// The setup at the first start.
     Welcome(Box<Welcome>),
@@ -147,6 +156,9 @@ pub struct App {
     folder: String,
     editor: Option<Box<Editor>>,
     dialog: Option<Dialog>,
+    /// Asking whether to really leave a shared book. Apart from `dialog`,
+    /// so that whatever is open there is still there after staying.
+    leaving: Option<Leaving>,
     /// A join attempt in progress, before the book has arrived.
     joining: Option<Session>,
     /// Changes that arrived before the snapshot they build on.
@@ -183,6 +195,7 @@ impl App {
             folder: String::new(),
             editor: None,
             dialog,
+            leaving: None,
             joining: None,
             early_updates: Vec::new(),
             avatars: Avatars::default(),
@@ -246,7 +259,7 @@ impl App {
         // With Shift first: the other one would take it too.
         let pressed = |shortcut| ctx.input_mut(|i| i.consume_shortcut(shortcut));
         let actions = pressed(&commands::FIND_ACTION);
-        if !actions && !pressed(&commands::FIND_PLACE) {
+        if !actions && !pressed(&commands::FIND_PLACE) || self.leaving.is_some() {
             return;
         }
         let mut open = true;
@@ -335,7 +348,55 @@ impl App {
             self.open_finder(ctx, false);
         }
         if out.close {
+            if self.sharing() {
+                self.leaving = Some(Leaving::Book);
+            } else {
+                self.close_editor();
+            }
+        }
+    }
+
+    /// Whether a book is open that is shared, by us or by somebody else.
+    fn sharing(&self) -> bool {
+        self.editor.as_ref().is_some_and(|editor| editor.session.is_some())
+    }
+
+    /// Ask before leaving a shared book.
+    fn show_leaving(&mut self, ctx: &Context) {
+        let Some(way) = self.leaving else { return };
+        // The session may end by itself in the meantime.
+        let Some(session) = self.editor.as_ref().and_then(|editor| editor.session.as_ref()) else {
+            self.leaving = None;
+            return;
+        };
+        let text = if !session.is_host {
+            format!(
+                "{}\n\n{}",
+                t("You are working on a book somebody else is sharing. If you leave, you need the invite code to come back."),
+                t("Your copy of the book is saved in the folder \"Shared books\"."),
+            )
+        } else if session.peers.is_empty() {
+            t("You are sharing this book. If you leave, sharing stops and the invite code no longer works.").to_owned()
+        } else {
+            let names: Vec<&str> = session.peers.values().map(|peer| peer.name.as_str()).collect();
+            tf(
+                "You are sharing this book. If you leave, the session ends for everyone in it: {names}.",
+                &[("names", &names.join(", "))],
+            )
+        };
+        let (clicked, x) = theme::dialog(ctx, "dlg-leaving", t("Leave the shared book?"), 360.0, |ui| {
+            ui.label(text);
+            theme::dialog_buttons(ui, &["Leave", "Stay"])
+        });
+        if clicked == Some(0) {
+            self.leaving = None;
+            self.dialog = None;
             self.close_editor();
+            if way == Leaving::App {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        } else if clicked.is_some() || x {
+            self.leaving = None;
         }
     }
 
@@ -1346,6 +1407,7 @@ impl Drop for App {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
         self.pens.feed(ctx, raw_input);
+        crate::clip::prefer_pictures(raw_input);
     }
 
     fn on_exit(&mut self) {
@@ -1356,6 +1418,10 @@ impl eframe::App for App {
         // Network traffic and autosave run here rather than in `ui` so they
         // keep going while the window is hidden or minimized.
         self.poll_join();
+        if ctx.input(|i| i.viewport().close_requested()) && self.sharing() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.leaving = Some(Leaving::App);
+        }
         if let Some(layout) = self.layout_watcher.watch(ctx, self.settings.seen_layout) {
             self.settings.seen_layout = layout;
             self.settings.save();
@@ -1384,7 +1450,7 @@ impl eframe::App for App {
         self.find_shortcuts(&ctx);
 
         if let Some(editor) = &mut self.editor {
-            editor.canvas.keys_enabled = self.dialog.is_none();
+            editor.canvas.keys_enabled = self.dialog.is_none() && self.leaving.is_none();
             let out = editor.ui(ui, &mut self.settings);
             self.finish(out, &ctx);
         } else {
@@ -1398,6 +1464,7 @@ impl eframe::App for App {
         }
 
         self.show_dialog(&ctx);
+        self.show_leaving(&ctx);
         self.pens.show_cursor(&ctx);
     }
 }
