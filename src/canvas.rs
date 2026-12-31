@@ -126,10 +126,17 @@ impl Tool {
 
     /// Tooltip text; `key` is the label of its shortcut, if it has one.
     pub fn tip(self, key: Option<&str>) -> String {
-        match key {
+        let name = match key {
             Some(key) => format!("{}  [{key}]", self.name()),
             None => self.name().to_owned(),
-        }
+        };
+        let more = match self {
+            Tool::Pen | Tool::Fill => t("Alt+click takes a colour from the page"),
+            Tool::Rect | Tool::Ellipse | Tool::Diamond => t("Hold Shift to make it as wide as it is high"),
+            Tool::Line | Tool::Arrow => t("Hold Shift to keep it straight"),
+            _ => return name,
+        };
+        format!("{name}\n{more}")
     }
 
     pub fn icon(self) -> &'static str {
@@ -361,6 +368,8 @@ pub struct Canvas {
     guides: Vec<[Pos2; 2]>,
     /// For measuring text; there once the page has been drawn.
     ctx: Option<egui::Context>,
+    /// The picture a colour was last looked up in, if it could be read.
+    sampled: Option<(String, Option<image::RgbaImage>)>,
 }
 
 impl Default for Canvas {
@@ -394,6 +403,7 @@ impl Default for Canvas {
             poured: None,
             guides: Vec::new(),
             ctx: None,
+            sampled: None,
         }
     }
 }
@@ -580,6 +590,20 @@ fn paint_inside(painter: &Painter, outline: &[Pos2], color: Color32) {
     painter.add(Shape::mesh(mesh));
 }
 
+/// The colour that a click with Alt takes, beside the pointer.
+fn paint_picker(ctx: &egui::Context, at: Pos2, color: Option<Color32>) {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, Id::unique("picker-cursor"));
+    let painter = ctx.layer_painter(layer);
+    let dark = Color32::from_rgb(0x20, 0x20, 0x20);
+    let spot = at + vec2(20.0, 20.0);
+    painter.circle_filled(spot, 12.0, Color32::WHITE);
+    match color {
+        Some(color) => painter.circle_filled(spot, 9.5, color),
+        None => painter.line_segment([spot + vec2(-6.0, 6.0), spot + vec2(6.0, -6.0)], Stroke::new(1.5, dark)),
+    };
+    painter.circle_stroke(spot, 12.0, Stroke::new(1.0, dark));
+}
+
 /// The bucket beside the cross of the paint bucket's cursor, with a drop of its
 /// colour. Faded where there is nothing to fill; a struck-out drop takes fills
 /// away.
@@ -680,6 +704,32 @@ fn handles(el: &Element) -> Vec<Pos2> {
         let r = el.rect();
         vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
     }
+}
+
+/// Where a new shape ends with Shift held: as wide as it is high, and lines
+/// at even angles.
+fn perfect_end(kind: Kind, start: Pos2, cur: Pos2) -> Pos2 {
+    let d = cur - start;
+    if kind.is_linear() {
+        let step = std::f32::consts::PI / 12.0;
+        let (sin, cos) = ((d.y.atan2(d.x) / step).round() * step).sin_cos();
+        let along = vec2(cos, sin);
+        return start + along * d.dot(along);
+    }
+    let side = d.x.abs().max(d.y.abs());
+    start + vec2(side.copysign(d.x), side.copysign(d.y))
+}
+
+/// Where a dragged corner goes with Shift held: the proportions stay.
+fn perfect_corner(orig: &Element, handle: usize, cur: Pos2) -> Pos2 {
+    let all = handles(orig);
+    if orig.kind.is_linear() {
+        return perfect_end(orig.kind, all[1 - handle], cur);
+    }
+    let fixed = all[(handle + 2) % 4];
+    let (d, size) = (cur - fixed, orig.rect().size().max(Vec2::splat(1.0)));
+    let scale = (d.x.abs() / size.x).max(d.y.abs() / size.y);
+    fixed + vec2((size.x * scale).copysign(d.x), (size.y * scale).copysign(d.y))
 }
 
 fn resized(orig: &Element, handle: usize, cur: Pos2) -> Element {
@@ -858,6 +908,68 @@ impl Canvas {
         let works = pour.works(self.fill.is_some());
         self.poured = Some((self.cache_rev, self.cache_page.clone(), pour));
         works
+    }
+
+    /// The colour that shows at a point, as it is stored. `None` on the empty
+    /// page.
+    fn color_at(&mut self, book: &Book, p: Pos2, tol: f32, dark: bool) -> Option<Color32> {
+        for el in self.elements.iter().rev() {
+            let near = |line: &[Pos2]| line.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= tol + el.width / 2.0);
+            match el.kind {
+                Kind::Line | Kind::Arrow | Kind::Text => {
+                    if hit(el, p, tol) {
+                        return Some(el.stroke);
+                    }
+                }
+                Kind::Stroke if el.width > 0.0 && near(&stroke_points(el)) => return Some(el.stroke),
+                Kind::Rect | Kind::Ellipse | Kind::Diamond | Kind::Grid => {
+                    let mut line = edge_of(el);
+                    line.extend(line.first().copied());
+                    if near(&line) {
+                        return Some(el.stroke);
+                    }
+                    let cell = el.grid.cell_at(el.rect(), p).filter(|_| el.kind == Kind::Grid);
+                    let color = cell.and_then(|cell| el.grid.cells.get(&cell).copied()).or(el.fill);
+                    if let Some(color) = color.filter(|_| inside(el, p)) {
+                        return Some(color);
+                    }
+                }
+                Kind::Stroke => {
+                    if let Some(color) = shown_fill(el).filter(|_| inside(el, p)) {
+                        return Some(color);
+                    }
+                }
+                Kind::Image if inside(el, p) => {
+                    if self.sampled.as_ref().is_none_or(|(blob, _)| *blob != el.blob) {
+                        let img = book.blob(&el.blob).and_then(|bytes| image::load_from_memory(&bytes).ok());
+                        self.sampled = Some((el.blob.clone(), img.map(|img| img.to_rgba8())));
+                    }
+                    let Some((_, Some(img))) = &self.sampled else { return None };
+                    let at = (p - el.rect().min) / el.rect().size() * vec2(img.width() as f32, img.height() as f32);
+                    let (x, y) = ((at.x as u32).min(img.width() - 1), (at.y as u32).min(img.height() - 1));
+                    let [r, g, b, a] = img.get_pixel(x, y).0;
+                    // Pictures look the same on both themes; stored colours do not.
+                    if a > 100 {
+                        return Some(adapt(Color32::from_rgb(r, g, b), dark));
+                    }
+                }
+                Kind::Doc if inside(el, p) => return Some(el.fill.unwrap_or(el.stroke)),
+                _ if el.kind.is_widget() && inside(el, p) => return el.fill.filter(|_| el.kind.takes_fill()),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Draw or fill with the colour at a point from now on.
+    fn pick_color(&mut self, book: &Book, p: Pos2, tol: f32, dark: bool) {
+        let Some(color) = self.color_at(book, p, tol, dark) else { return };
+        if self.tool == Tool::Fill {
+            self.fill = Some(fill_ink(color, false));
+            self.see_through = !color.is_opaque();
+        } else {
+            self.stroke = fill_ink(color, false);
+        }
     }
 
     /// Start colouring with the paint bucket held down.
@@ -2142,13 +2254,23 @@ impl Canvas {
         }
         let view = View { origin: rect.min.to_vec2() + self.pan, zoom: self.zoom };
         let tol = 5.0 / self.zoom;
+        // With Alt, the pencil and the paint bucket take a colour instead.
+        let picking = matches!(self.tool, Tool::Pen | Tool::Fill)
+            && !panning
+            && matches!(self.drag, Drag::None)
+            && ctx.input(|i| i.modifiers.alt);
 
         if resp.hovered() || resp.dragged() {
             let hover = resp.hover_pos().map(|s| view.w(s));
             let icon = self.cursor_icon(&resp, panning, hover, tol);
             // The cross marks the point; the bucket beside it is drawn here,
             // as systems have none among their cursors.
-            if self.tool == Tool::Fill && icon == CursorIcon::Crosshair {
+            if picking {
+                if let Some(at) = resp.hover_pos() {
+                    let color = self.color_at(book, view.w(at), tol, p.dark);
+                    paint_picker(&ctx, at, color.map(|c| adapt(fill_ink(c, false), p.dark)));
+                }
+            } else if self.tool == Tool::Fill && icon == CursorIcon::Crosshair {
                 if let Some(at) = resp.hover_pos() {
                     let still = ctx.input(|i| i.pointer.delta() == Vec2::ZERO);
                     if !still {
@@ -2168,6 +2290,10 @@ impl Canvas {
                 let origin = ctx.input(|i| i.pointer.press_origin());
                 if let Some(start) = origin.map(|s| view.w(s)).or(pointer_w) {
                     self.drag = match self.tool {
+                        _ if picking => {
+                            self.pick_color(book, start, tol, p.dark);
+                            Drag::None
+                        }
                         Tool::Select => self.begin_select_drag(start, tol, shift),
                         Tool::Pen => Drag::Draw(vec![start]),
                         Tool::Eraser => Drag::Erase { any: false },
@@ -2216,9 +2342,16 @@ impl Canvas {
                                 }
                             }
                         }
-                        Drag::Shape { cur, .. }
-                        | Drag::Move { cur, .. }
-                        | Drag::Resize { cur, .. }
+                        Drag::Shape { start, cur } => {
+                            *cur = match self.tool.kind().filter(|_| shift) {
+                                Some(kind) => perfect_end(kind, *start, pw),
+                                None => pw,
+                            };
+                        }
+                        Drag::Resize { handle, orig, cur } => {
+                            *cur = if shift { perfect_corner(orig, *handle, pw) } else { pw };
+                        }
+                        Drag::Move { cur, .. }
                         | Drag::Marquee { cur, .. } => *cur = pw,
                         Drag::Erase { any } => {
                             if let Some(id) =
@@ -2238,7 +2371,8 @@ impl Canvas {
                         other => other,
                     };
                     // Holding Ctrl leaves things exactly where they are put.
-                    let snap = !ctx.input(|i| i.modifiers.command);
+                    let even = shift && matches!(self.drag, Drag::Resize { .. });
+                    let snap = !even && !ctx.input(|i| i.modifiers.command);
                     self.line_up(snap, Rect::from_min_max(view.w(rect.min), view.w(rect.max)));
                     if let Some(id) = erase {
                         book.delete_element(page, &id);
@@ -2254,6 +2388,7 @@ impl Canvas {
             if resp.clicked() {
                 if let Some(at) = pointer_w {
                     match self.tool {
+                        _ if picking => self.pick_color(book, at, tol, p.dark),
                         Tool::Select => match self.hit_test(at, tol) {
                             Some(id) if shift => {
                                 if let Some(i) = self.selection.iter().position(|s| s == &id) {
@@ -3437,5 +3572,24 @@ impl Canvas {
                 self.pan = canvas.size() / 2.0 - target.to_vec2() * self.zoom;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_makes_perfect_shapes() {
+        let start = pos2(100.0, 100.0);
+        assert_eq!(perfect_end(Kind::Rect, start, pos2(160.0, 130.0)), pos2(160.0, 160.0));
+        assert_eq!(perfect_end(Kind::Ellipse, start, pos2(90.0, 60.0)), pos2(60.0, 60.0));
+        let flat = perfect_end(Kind::Line, start, pos2(200.0, 104.0));
+        assert!((flat - pos2(200.0, 100.0)).length() < 0.01, "{flat}");
+        let mut el = Element::new(Kind::Rect);
+        (el.x, el.y, el.w, el.h) = (100.0, 100.0, 40.0, 20.0);
+        // The bottom right corner, and the top left one.
+        assert_eq!(perfect_corner(&el, 2, pos2(180.0, 121.0)), pos2(180.0, 140.0));
+        assert_eq!(perfect_corner(&el, 0, pos2(120.0, 80.0)), pos2(60.0, 80.0));
     }
 }

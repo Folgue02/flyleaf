@@ -532,7 +532,7 @@ impl Editor {
                 ui.painter().rect_filled(ui.max_rect(), 0, p.canvas);
                 ui.centered_and_justified(|ui| {
                     ui.label(
-                        RichText::new(t("This book has no pages yet. Add one from the outline."))
+                        RichText::new(t("This book has no pages yet. Add one with the + beside a section."))
                             .color(p.text_weak),
                     );
                 });
@@ -1447,9 +1447,28 @@ impl Editor {
                             vec![c + vec2(-2.5, -4.0), c + vec2(3.5, 0.0), c + vec2(-2.5, 4.0)]
                         };
                         ui.painter().add(Shape::convex_polygon(tri, p.text_weak, Stroke::NONE));
-                        if self.comment_badge(ui, row.rect, &chapter.id).1 {
+                        let (badge, comments_clicked) = self.comment_badge(ui, row.rect, &chapter.id);
+                        if comments_clicked {
                             self.comment_section = Some(chapter.id.clone());
                             self.open_comments = true;
+                        }
+                        // Out of the way until the pointer comes, unless the
+                        // section has nothing else to show.
+                        if chapter.pages.is_empty() || ui.rect_contains_pointer(row.rect) {
+                            let size = vec2(22.0, row.rect.height());
+                            let area = egui::Rect::from_min_size(
+                                Pos2::new(row.rect.right() - badge - size.x, row.rect.top()),
+                                size,
+                            );
+                            let add = ui
+                                .interact(area, ui.scope_id().with(("add", &chapter.id)), Sense::click())
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .on_hover_text(t("Add page"));
+                            let color = if add.hovered() { p.text } else { p.text_weak };
+                            ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, icons::PLUS, theme::font(12.0), color);
+                            if add.clicked() {
+                                action = Some(OutlineAction::AddPage(chapter.id.clone()));
+                            }
                         }
                         if row.double_clicked() {
                             out.dialog = Some(rename_section_dialog(chapter));
@@ -1578,19 +1597,6 @@ impl Editor {
                                     ui.close();
                                 }
                             });
-                        }
-                        let add = ui
-                            .horizontal(|ui| {
-                                ui.add_space(24.0 + inset);
-                                ui.add(
-                                    Label::new(RichText::new(t("+ Add page")).size(12.0).color(p.text_weak))
-                                        .selectable(false)
-                                        .sense(Sense::click()),
-                                )
-                            })
-                            .inner;
-                        if add.clicked() {
-                            action = Some(OutlineAction::AddPage(chapter.id.clone()));
                         }
                         ui.add_space(4.0);
                     }
