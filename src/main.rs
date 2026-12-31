@@ -21,6 +21,7 @@
 //! - `library`  folders for the books on this computer
 //! - `keys`     tool shortcuts and keyboard layouts
 //! - `net`      peer-to-peer sessions over iroh
+//! - `pen`      how hard the pens of tablets are pressed
 //! - `picker`   file pickers that do not hold up the window
 //! - `theme`    the Windows 7 flavoured light/dark skin and custom widgets
 //! - `settings` user preferences and data locations
@@ -50,6 +51,7 @@ mod library;
 mod markdown;
 mod mcp;
 mod net;
+mod pen;
 mod picker;
 mod render;
 mod settings;

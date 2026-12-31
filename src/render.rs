@@ -312,6 +312,14 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             if el.width == 0.0 {
                 return;
             }
+            // Lines of a pen that was pressed more and less, piece by piece.
+            if let Some(widths) = crate::canvas::stroke_widths(el, &points) {
+                let pts = crate::canvas::smooth(&points);
+                for (at, w) in pts.windows(2).zip(widths.windows(2)) {
+                    let _ = writeln!(out, r#"<line x1="{:.1}" y1="{:.1}" x2="{:.1}" y2="{:.1}" stroke="{ink}" stroke-width="{:.2}" stroke-linecap="round"/>"#, at[0].x, at[0].y, at[1].x, at[1].y, sw * (w[0] + w[1]) / 2.0);
+                }
+                return;
+            }
             let _ = writeln!(out, r#"<polyline points="{line}" fill="none" stroke="{ink}" stroke-width="{sw}" stroke-linecap="round" stroke-linejoin="round"/>"#);
         }
         Kind::Text => {

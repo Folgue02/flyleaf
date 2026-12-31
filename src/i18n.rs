@@ -410,6 +410,8 @@ static TEXTS: &[[&str; 4]] = &[
     ["Double-click an empty spot to start typing", "Doppelklick auf eine leere Stelle, um zu schreiben", "Doble clic en un espacio vacío para escribir", "Doppio clic su uno spazio vuoto per scrivere"],
     ["Size of new text", "Größe von neuem Text", "Tamaño del texto nuevo", "Dimensione del nuovo testo"],
     ["Mouse wheel", "Mausrad", "Rueda del ratón", "Rotellina del mouse"],
+    ["Pen tablet", "Grafiktablett", "Tableta gráfica", "Tavoletta grafica"],
+    ["Press harder for thicker lines", "Fester drücken für dickere Linien", "Apretar más para trazos más gruesos", "Premere più forte per linee più spesse"],
     ["Moves the page (hold Ctrl to zoom)", "Verschiebt die Seite (Strg halten zum Zoomen)", "Desplaza la página (mantén Ctrl para hacer zoom)", "Scorre la pagina (tieni premuto Ctrl per lo zoom)"],
     ["Zooms in and out", "Zoomt hinein und heraus", "Acerca y aleja", "Ingrandisce e riduce"],
     ["Keyboard", "Tastatur", "Teclado", "Tastiera"],

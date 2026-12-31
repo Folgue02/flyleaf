@@ -513,6 +513,7 @@ impl Editor {
                 }
                 self.canvas.layout = settings.keyboard_layout();
                 self.canvas.wheel_zooms = settings.wheel_zooms;
+                self.canvas.pen_pressure = settings.pen_pressure;
                 self.canvas.double_click_text = settings.double_click_text;
                 cursor = self.canvas.show(
                     ui,

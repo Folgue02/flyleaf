@@ -216,7 +216,7 @@ impl View {
 
 enum Drag {
     None,
-    Draw(Vec<Pos2>),
+    Draw(Trace),
     Shape { start: Pos2, cur: Pos2 },
     /// `ids` is the selection plus everything inside selected containers.
     /// `free` is set while Alt is held: the drag may leave its container.
@@ -225,6 +225,39 @@ enum Drag {
     Marquee { start: Pos2, cur: Pos2 },
     Erase { any: bool },
     Paint(Paint),
+}
+
+/// A line being drawn, with how hard the pen was pressed where that is known.
+#[derive(Default)]
+struct Trace {
+    points: Vec<Pos2>,
+    forces: Vec<Option<u8>>,
+}
+
+impl Trace {
+    /// Add a point, unless it is closer to the last one than `min`.
+    fn add(&mut self, at: Pos2, force: Option<u8>, min: f32) {
+        match (self.points.last(), self.forces.last_mut()) {
+            (Some(last), Some(felt)) if last.distance(at) < min => *felt = (*felt).max(force),
+            _ => {
+                self.points.push(at);
+                self.forces.push(force);
+            }
+        }
+    }
+
+    /// As stored in elements: empty if no pen was felt.
+    fn pressure(&self) -> Vec<u8> {
+        // Some systems tell only a moment after the pen came down.
+        let Some(mut last) = self.forces.iter().flatten().next().copied() else { return Vec::new() };
+        self.forces
+            .iter()
+            .map(|force| {
+                last = force.unwrap_or(last);
+                last
+            })
+            .collect()
+    }
 }
 
 /// The paint bucket held down. What it was put on decides what it colours on
@@ -342,6 +375,15 @@ pub struct Canvas {
     width: f32,
     pub font: f32,
     pub wheel_zooms: bool,
+    /// Lines get thicker when a pen is pressed harder.
+    pub pen_pressure: bool,
+    /// Where the pointer went since it was pressed, on screen, and how hard
+    /// the pen was pressed there. Only while the pencil is in use.
+    trail: Vec<(Pos2, Option<u8>)>,
+    /// Whether it is still pressed.
+    trailing: bool,
+    /// How hard the pen was pressed last.
+    force: Option<u8>,
     pub double_click_text: bool,
     pub keymap: Keymap,
     pub layout: Layout,
@@ -386,6 +428,10 @@ impl Default for Canvas {
             width: 2.0,
             font: 16.0,
             wheel_zooms: false,
+            pen_pressure: true,
+            trail: Vec::new(),
+            trailing: false,
+            force: None,
             double_click_text: true,
             keymap: Keymap::default(),
             layout: Layout::English,
@@ -434,6 +480,40 @@ fn dist_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 fn stroke_points(el: &Element) -> Vec<Pos2> {
     el.points.iter().map(|n| pos2(el.x + n[0] * el.w, el.y + n[1] * el.h)).collect()
+}
+
+/// How much wider than its usual width a line is where the pen was pressed
+/// this hard. Pressing half as hard as possible gives the usual width.
+fn swell(pressure: u8) -> f32 {
+    0.25 + 1.5 * pressure as f32 / 255.0
+}
+
+/// How wide a freehand line is along `smooth(pts)`, as a share of its usual
+/// width. `None` if it is even.
+pub fn stroke_widths(el: &Element, pts: &[Pos2]) -> Option<Vec<f32>> {
+    if el.pressure.len() != pts.len() || pts.len() < 2 {
+        return None;
+    }
+    if pts.len() == 2 {
+        return Some(el.pressure.iter().map(|p| swell(*p)).collect());
+    }
+    let mut out = vec![swell(el.pressure[0])];
+    for (at, force) in pts.windows(2).zip(el.pressure.windows(2)) {
+        let steps = smooth_steps(at[0], at[1]);
+        let (from, to) = (swell(force[0]), swell(force[1]));
+        out.extend((1..=steps).map(|step| from + (to - from) * step as f32 / steps as f32));
+    }
+    Some(out)
+}
+
+/// The width of a line where it is widest.
+fn widest(el: &Element) -> f32 {
+    el.width * el.pressure.iter().max().map_or(1.0, |p| swell(*p))
+}
+
+/// And where it is thinnest.
+fn thinnest(el: &Element) -> f32 {
+    el.width * el.pressure.iter().min().map_or(1.0, |p| swell(*p))
 }
 
 /// Whether a freehand line can hold a fill of its own: its ends meet, or it is
@@ -685,7 +765,7 @@ fn hit(el: &Element, p: Pos2, tol: f32) -> bool {
             dist_to_segment(p, a, b) <= tol + el.width / 2.0
         }
         Kind::Stroke => {
-            let reach = tol + el.width / 2.0;
+            let reach = tol + widest(el) / 2.0;
             if !el.rect().expand(reach).contains(p) {
                 return false;
             }
@@ -861,7 +941,7 @@ impl Canvas {
                 line.extend(line.first().copied());
             }
             let below = ground == Some(i);
-            barriers.push(Barrier { line, width: el.width.max(0.5), below });
+            barriers.push(Barrier { line, width: thinnest(el).max(0.5), below });
         }
         let Some(area) = flood::area_at(p, &barriers, limit.as_deref()) else {
             // Too small a shape to find room in, or right on its line.
@@ -914,7 +994,7 @@ impl Canvas {
     /// page.
     fn color_at(&mut self, book: &Book, p: Pos2, tol: f32, dark: bool) -> Option<Color32> {
         for el in self.elements.iter().rev() {
-            let near = |line: &[Pos2]| line.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= tol + el.width / 2.0);
+            let near = |line: &[Pos2]| line.windows(2).any(|w| dist_to_segment(p, w[0], w[1]) <= tol + widest(el) / 2.0);
             match el.kind {
                 Kind::Line | Kind::Arrow | Kind::Text => {
                     if hit(el, p, tol) {
@@ -1543,14 +1623,48 @@ impl Canvas {
         el
     }
 
-    fn create_stroke(&mut self, book: &mut Book, page: &str, mut pts: Vec<Pos2>) {
-        if pts.is_empty() {
-            return;
+    fn traced(&self, trace: &Trace) -> Element {
+        let mut el = self.stroke_element(&trace.points);
+        el.pressure = trace.pressure();
+        el
+    }
+
+    /// Note where the pencil goes from the moment it is pressed, with every
+    /// position since the last frame rather than just the latest.
+    fn follow_pencil(&mut self, ctx: &egui::Context) {
+        ctx.input(|i| {
+            // Pens tell how hard they are pressed right before each position.
+            let mut felt = None;
+            for event in &i.events {
+                match event {
+                    egui::Event::Touch { force, .. } => felt = *force,
+                    egui::Event::PointerMoved(at) => {
+                        let felt = felt.take().filter(|_| self.pen_pressure);
+                        self.force = felt.map(|f| (f.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        if self.trailing {
+                            self.trail.push((*at, self.force));
+                        }
+                    }
+                    egui::Event::PointerButton { pos, button: PointerButton::Primary, pressed, .. } => {
+                        self.trailing = *pressed;
+                        if *pressed {
+                            self.trail.clear();
+                            self.trail.push((*pos, self.force));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+
+    fn create_stroke(&mut self, book: &mut Book, page: &str, mut trace: Trace) {
+        let Some(first) = trace.points.first().copied() else { return };
+        if trace.points.len() == 1 {
+            trace.points.push(first + vec2(0.5, 0.5));
+            trace.forces.push(trace.forces[0]);
         }
-        if pts.len() == 1 {
-            pts.push(pts[0] + vec2(0.5, 0.5));
-        }
-        let mut el = self.stroke_element(&pts);
+        let mut el = self.traced(&trace);
         el.parent = self.container_at(&el, &[]);
         book.put_element(page, &el);
         self.commit(book, page);
@@ -1578,8 +1692,8 @@ impl Canvas {
     /// collaborators can watch it happen.
     pub fn draft(&self) -> Vec<Element> {
         match &self.drag {
-            Drag::Draw(points) if points.len() >= 2 => {
-                let mut el = self.stroke_element(points);
+            Drag::Draw(trace) if trace.points.len() >= 2 => {
+                let mut el = self.traced(trace);
                 el.id = "draft".to_owned();
                 vec![el]
             }
@@ -2065,7 +2179,7 @@ impl Canvas {
         self.guides.clear();
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::None => {}
-            Drag::Draw(points) => self.create_stroke(book, page, points),
+            Drag::Draw(trace) => self.create_stroke(book, page, trace),
             Drag::Shape { start, cur } => {
                 if let Some(kind) = self.tool.kind() {
                     self.create_shape(book, page, kind, start, cur);
@@ -2284,6 +2398,9 @@ impl Canvas {
         }
 
         // ----------------------------------------------------------- tools
+        if self.tool == Tool::Pen {
+            self.follow_pencil(&ctx);
+        }
         let pointer_w = resp.interact_pointer_pos().map(|s| view.w(s));
         if !panning {
             if resp.drag_started_by(PointerButton::Primary) {
@@ -2295,7 +2412,7 @@ impl Canvas {
                             Drag::None
                         }
                         Tool::Select => self.begin_select_drag(start, tol, shift),
-                        Tool::Pen => Drag::Draw(vec![start]),
+                        Tool::Pen => Drag::Draw(Trace::default()),
                         Tool::Eraser => Drag::Erase { any: false },
                         Tool::Fill => self.begin_paint(book, page, start),
                         Tool::Text | Tool::Pan => Drag::None,
@@ -2320,27 +2437,12 @@ impl Canvas {
                         *free = alt;
                     }
                     match &mut self.drag {
-                        Drag::Draw(points) => {
-                            // Take every pointer sample of this frame, not just
-                            // the last one, so fast strokes stay round.
-                            let mut samples: Vec<Pos2> = ctx.input(|i| {
-                                i.events
-                                    .iter()
-                                    .filter_map(|e| match e {
-                                        egui::Event::PointerMoved(s) => Some(view.w(*s)),
-                                        _ => None,
-                                    })
-                                    .collect()
-                            });
-                            if samples.is_empty() {
-                                samples.push(pw);
-                            }
+                        Drag::Draw(trace) => {
                             let min = 0.75 / self.zoom;
-                            for sample in samples {
-                                if points.last().is_none_or(|l| (sample - *l).length() >= min) {
-                                    points.push(sample);
-                                }
+                            for (at, force) in self.trail.drain(..) {
+                                trace.add(view.w(at), force, min);
                             }
+                            trace.add(pw, self.force, min);
                         }
                         Drag::Shape { start, cur } => {
                             *cur = match self.tool.kind().filter(|_| shift) {
@@ -2382,6 +2484,12 @@ impl Canvas {
                 }
             }
             if resp.drag_stopped() {
+                if let Drag::Draw(trace) = &mut self.drag {
+                    // The last bit, up to where it was let go.
+                    for (at, force) in self.trail.drain(..) {
+                        trace.add(view.w(at), force, 0.75 / self.zoom);
+                    }
+                }
                 self.finish_drag(&painter, book, page, shift);
             }
 
@@ -2404,7 +2512,11 @@ impl Canvas {
                             None => self.selection.clear(),
                         },
                         Tool::Text => self.create_text(book, page, at),
-                        Tool::Pen => self.create_stroke(book, page, vec![at]),
+                        Tool::Pen => {
+                            // A dot, as big as the pen was pressed.
+                            let force = self.trail.drain(..).filter_map(|(_, force)| force).max();
+                            self.create_stroke(book, page, Trace { points: vec![at], forces: vec![force] });
+                        }
                         Tool::Eraser => {
                             if let Some(id) = self.hit_test(at, tol) {
                                 book.delete_element(page, &id);
@@ -2652,10 +2764,8 @@ impl Canvas {
         }
 
         match &self.drag {
-            Drag::Draw(points) => {
-                let pts: Vec<Pos2> = points.iter().map(|w| view.s(*w)).collect();
-                let color = adapt(self.stroke, p.dark);
-                paint_pencil(&painter, &pts, (self.width * view.zoom).max(0.5), color);
+            Drag::Draw(trace) if trace.points.len() >= 2 => {
+                paint_element(&painter, view, &self.traced(trace), p, false, None);
             }
             Drag::Shape { start, cur } => {
                 if let Some(kind) = self.tool.kind() {
@@ -3221,7 +3331,13 @@ fn paint_element(
                 }
             }
             if el.width > 0.0 {
-                paint_pencil(painter, &pts, line.width, line.color);
+                match stroke_widths(el, &pts) {
+                    Some(widths) => {
+                        let widths: Vec<f32> = widths.iter().map(|w| w * line.width).collect();
+                        paint_ribbon(painter, &smooth(&pts), &widths, line.color);
+                    }
+                    None => paint_pencil(painter, &pts, line.width, line.color),
+                }
             }
         }
         Kind::Text => {
@@ -3465,6 +3581,11 @@ fn paint_cursor(painter: &Painter, at: Pos2, name: &str, color: Color32) {
     painter.galley(tag.min + vec2(4.0, 2.0), galley, Color32::WHITE);
 }
 
+/// Into how many pieces `smooth` cuts the way between two points.
+fn smooth_steps(a: Pos2, b: Pos2) -> usize {
+    ((a.distance(b) / 4.0) as usize).clamp(1, 8)
+}
+
 /// Round off a polyline (in screen space) with a Catmull-Rom spline. Only
 /// segments long enough to look angular get extra points, so this costs
 /// nothing in storage and little at paint time.
@@ -3480,7 +3601,7 @@ pub fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
         let p1 = pts[i].to_vec2();
         let p2 = pts[i + 1].to_vec2();
         let p3 = pts[(i + 2).min(last)].to_vec2();
-        let steps = (((p2 - p1).length() / 4.0) as usize).clamp(1, 8);
+        let steps = smooth_steps(pts[i], pts[i + 1]);
         for step in 1..=steps {
             let t = step as f32 / steps as f32;
             let (t2, t3) = (t * t, t * t * t);
@@ -3493,6 +3614,83 @@ pub fn smooth(pts: &[Pos2]) -> Vec<Pos2> {
         }
     }
     out
+}
+
+/// Paint a line that is not equally wide all along, with soft edges and round
+/// ends and corners.
+fn paint_ribbon(painter: &Painter, pts: &[Pos2], widths: &[f32], color: Color32) {
+    let feather = 1.0 / painter.ctx().pixels_per_point();
+    // Points on top of each other have no direction.
+    let mut line: Vec<(Pos2, f32)> = Vec::with_capacity(pts.len());
+    for (at, width) in pts.iter().zip(widths) {
+        match line.last_mut() {
+            Some(last) if last.0.distance(*at) < 0.05 => last.1 = last.1.max(*width),
+            _ => line.push((*at, *width)),
+        }
+    }
+    let mut mesh = egui::Mesh::default();
+    // Lines thinner than a pixel are paler instead.
+    let ink = |width: f32| color.gamma_multiply((width / feather).min(1.0));
+    let disc = |mesh: &mut egui::Mesh, at: Pos2, width: f32| {
+        let radius = width / 2.0;
+        if width <= feather {
+            return;
+        }
+        let sides = (radius * 2.0).clamp(10.0, 48.0) as u32;
+        let first = mesh.vertices.len() as u32;
+        mesh.colored_vertex(at, color);
+        for side in 0..sides {
+            let (sin, cos) = (side as f32 / sides as f32 * std::f32::consts::TAU).sin_cos();
+            mesh.colored_vertex(at + vec2(cos, sin) * (radius - feather / 2.0), color);
+            mesh.colored_vertex(at + vec2(cos, sin) * (radius + feather / 2.0), Color32::TRANSPARENT);
+        }
+        for side in 0..sides {
+            let (a, b) = (first + 1 + side * 2, first + 1 + (side + 1) % sides * 2);
+            mesh.add_triangle(first, a, b);
+            mesh.add_triangle(a, a + 1, b);
+            mesh.add_triangle(b, a + 1, b + 1);
+        }
+    };
+    let across = |mesh: &mut egui::Mesh, at: Pos2, width: f32, side: Vec2| {
+        let inner = ((width - feather) / 2.0).max(0.0);
+        let outer = inner + feather;
+        mesh.colored_vertex(at - side * outer, Color32::TRANSPARENT);
+        mesh.colored_vertex(at - side * inner, ink(width));
+        mesh.colored_vertex(at + side * inner, ink(width));
+        mesh.colored_vertex(at + side * outer, Color32::TRANSPARENT);
+    };
+    let join = |mesh: &mut egui::Mesh| {
+        let b = mesh.vertices.len() as u32 - 4;
+        let a = b - 4;
+        for i in 0..3 {
+            mesh.add_triangle(a + i, a + i + 1, b + i);
+            mesh.add_triangle(b + i, a + i + 1, b + i + 1);
+        }
+    };
+    let (Some(first), Some(last)) = (line.first().copied(), line.last().copied()) else { return };
+    disc(&mut mesh, first.0, first.1);
+    if line.len() >= 2 {
+        let side = |i: usize| (line[i + 1].0 - line[i].0).normalized().rot90();
+        across(&mut mesh, first.0, first.1, side(0));
+        for i in 1..line.len() {
+            let (at, width) = line[i];
+            let before = side(i - 1);
+            if i + 1 == line.len() {
+                across(&mut mesh, at, width, before);
+                join(&mut mesh);
+            } else if before.dot(side(i)) > 0.5 {
+                across(&mut mesh, at, width, (before + side(i)).normalized());
+                join(&mut mesh);
+            } else {
+                across(&mut mesh, at, width, before);
+                join(&mut mesh);
+                disc(&mut mesh, at, width);
+                across(&mut mesh, at, width, side(i));
+            }
+        }
+        disc(&mut mesh, last.0, last.1);
+    }
+    painter.add(Shape::mesh(mesh));
 }
 
 /// Paint a freehand line.
@@ -3578,6 +3776,38 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressing_harder_draws_wider() {
+        // A mouse is not felt, so its lines stay even.
+        let mut mouse = Trace::default();
+        mouse.add(pos2(0.0, 0.0), None, 1.0);
+        mouse.add(pos2(9.0, 0.0), None, 1.0);
+        assert!(mouse.pressure().is_empty());
+
+        // Felt only after it came down.
+        let mut late = Trace::default();
+        for (x, force) in [(0.0, None), (9.0, Some(20)), (18.0, None)] {
+            late.add(pos2(x, 0.0), force, 1.0);
+        }
+        assert_eq!(late.pressure(), [20, 20, 20]);
+
+        let mut pen = Trace::default();
+        pen.add(pos2(0.0, 0.0), Some(0), 1.0);
+        pen.add(pos2(0.1, 0.0), Some(10), 1.0);
+        pen.add(pos2(40.0, 0.0), Some(128), 1.0);
+        pen.add(pos2(80.0, 5.0), Some(255), 1.0);
+        assert_eq!(pen.pressure(), [10, 128, 255]);
+
+        let mut el = Element::new(Kind::Stroke);
+        el.pressure = pen.pressure();
+        let widths = stroke_widths(&el, &pen.points).unwrap();
+        assert_eq!(widths.len(), smooth(&pen.points).len());
+        assert!(widths.is_sorted());
+        assert!((swell(128) - 1.0).abs() < 0.01);
+        el.pressure.pop();
+        assert!(stroke_widths(&el, &pen.points).is_none());
+    }
 
     #[test]
     fn shift_makes_perfect_shapes() {

@@ -244,6 +244,9 @@ pub struct Element {
     pub text: String,
     /// Freehand points, normalised to the element box (0..1).
     pub points: Vec<[f32; 2]>,
+    /// How hard the pen was pressed at each of the points (0..255), or empty
+    /// for lines that are equally wide all along.
+    pub pressure: Vec<u8>,
     /// Key into the book's blob store (images).
     pub blob: String,
     /// Id of the container this element sits in, or empty.
@@ -273,6 +276,7 @@ impl Element {
             z: 0.0,
             text: String::new(),
             points: Vec::new(),
+            pressure: Vec::new(),
             blob: String::new(),
             parent: String::new(),
             value: kind.default_value(),
@@ -448,6 +452,8 @@ fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
         z: f64_of(v, "z"),
         text: str_of(v, "text"),
         points: unpack_points(&bytes_of(v, "pts")),
+        // Lines from before pens were felt are even.
+        pressure: bytes_of(v, "press").to_vec(),
         blob: str_of(v, "blob"),
         parent: str_of(v, "parent"),
         // Widgets made before state existed keep the look they had.
@@ -1045,6 +1051,9 @@ impl Book {
         if !el.points.is_empty() {
             set(&m, "pts", pack_points(&el.points));
         }
+        if !el.pressure.is_empty() {
+            set(&m, "press", el.pressure.clone());
+        }
         let text = match m.get("text") {
             Some(ValueOrContainer::Container(Container::Text(t))) => Some(t),
             _ => m.insert_container("text", LoroText::new()).ok(),
@@ -1305,6 +1314,9 @@ pub struct ElementWire {
     /// Absent in what older versions copied.
     #[serde(default)]
     grid: Option<GridWire>,
+    /// Absent in what older versions copied.
+    #[serde(default)]
+    pressure: Vec<u8>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -1337,6 +1349,7 @@ impl From<&Element> for ElementWire {
                 names: el.grid.names,
                 cells: el.grid.cells.iter().map(|(cell, c)| (*cell, c.to_srgba_unmultiplied())).collect(),
             }),
+            pressure: el.pressure.clone(),
         }
     }
 }
@@ -1358,6 +1371,7 @@ impl ElementWire {
             z: f64::MAX,
             text: self.text.clone(),
             points: self.points.clone(),
+            pressure: self.pressure.clone(),
             blob: self.blob.clone(),
             parent: self.parent.clone(),
             value: self.value,
@@ -1421,6 +1435,24 @@ mod tests {
         let mut old = old.as_object().unwrap().clone();
         old.remove("grid");
         assert!(serde_json::from_value::<ElementWire>(old.into()).unwrap().to_element().is_some());
+    }
+
+    #[test]
+    fn pen_pressure_is_stored() {
+        let mut book = Book::create("a").unwrap();
+        let page = book.outline()[0].pages[0].id.clone();
+        let mut el = Element::new(Kind::Stroke);
+        el.points = vec![[0.0, 0.0], [1.0, 1.0]];
+        // Drawn with a mouse, or by a version that did not feel pens.
+        book.put_element(&page, &el);
+        assert!(book.elements(&page)[0].pressure.is_empty());
+        el.pressure = vec![20, 250];
+        book.put_element(&page, &el);
+        assert_eq!(book.elements(&page)[0].pressure, el.pressure);
+        assert_eq!(ElementWire::from(&el).to_element().unwrap().pressure, el.pressure);
+        let mut old = serde_json::to_value(ElementWire::from(&el)).unwrap();
+        old.as_object_mut().unwrap().remove("pressure");
+        assert!(serde_json::from_value::<ElementWire>(old).unwrap().to_element().unwrap().pressure.is_empty());
     }
 
     #[test]

@@ -16,6 +16,7 @@ use crate::editor::{Editor, EditorOut};
 use crate::finder::{self, Entry, Finder};
 use crate::fit::{Part, Show, fit};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
+use crate::pen::Pens;
 use crate::picker::Picker;
 use crate::i18n::{t, tf};
 use crate::keys::LayoutWatcher;
@@ -154,6 +155,7 @@ pub struct App {
     layout_watcher: LayoutWatcher,
     /// Chooses the icon of the book with this id.
     icon_picker: Picker<(String, anyhow::Result<Vec<u8>>)>,
+    pens: Pens,
 }
 
 impl App {
@@ -186,6 +188,7 @@ impl App {
             avatars: Avatars::default(),
             layout_watcher: LayoutWatcher::default(),
             icon_picker: Picker::default(),
+            pens: Pens::new(cc),
         }
     }
 
@@ -1341,6 +1344,14 @@ impl Drop for App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
+        self.pens.feed(ctx, raw_input);
+    }
+
+    fn on_exit(&mut self) {
+        self.pens.stop();
+    }
+
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Network traffic and autosave run here rather than in `ui` so they
         // keep going while the window is hidden or minimized.
@@ -1387,5 +1398,6 @@ impl eframe::App for App {
         }
 
         self.show_dialog(&ctx);
+        self.pens.show_cursor(&ctx);
     }
 }

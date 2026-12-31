@@ -1894,14 +1894,19 @@ dependencies = [
  "loro",
  "postcard",
  "rand 0.10.5",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "rodio",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sys-locale",
  "tokio",
+ "wayland-client",
+ "wayland-protocols",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]
