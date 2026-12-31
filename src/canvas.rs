@@ -2,6 +2,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, TryRecvError};
+use std::time::{Duration, Instant};
 
 use egui::{
     CornerRadius,
@@ -12,10 +14,11 @@ use egui::{
 use egui_phosphor::regular as icons;
 
 use crate::book::{Book, Element, Kind, new_id};
+use crate::commands::COPY_PICTURE;
 use crate::flood::{self, Barrier};
 use crate::i18n::{t, tf};
 use crate::keys::{Action, Keymap, Layout};
-use crate::grid::{self, Cell, Change};
+use crate::grid::{self, Cell, Change, MOST_CELLS};
 use crate::markdown;
 use crate::theme::{self, Palette, font, page_font, pal};
 
@@ -391,6 +394,10 @@ pub struct Canvas {
     pub keys_enabled: bool,
     /// Why the last copy or paste did not work, for the editor to show.
     pub paste_error: Option<String>,
+    /// A picture being drawn for the clipboard, and since when.
+    copying: Option<(Receiver<anyhow::Result<egui::ColorImage>>, Instant)>,
+    /// Something to tell for a moment, and until when.
+    said: Option<(String, f64)>,
     /// Where "Paste" was chosen from the menu, and in which frame: the
     /// clipboard's contents arrive in the next one, if it has any.
     paste_at: Option<(Pos2, u64)>,
@@ -437,6 +444,8 @@ impl Default for Canvas {
             layout: Layout::English,
             keys_enabled: true,
             paste_error: None,
+            copying: None,
+            said: None,
             paste_at: None,
             menu_at: None,
             drag: Drag::None,
@@ -1304,6 +1313,82 @@ impl Canvas {
         }
     }
 
+    /// Copy the selection, or else the whole page, as a picture for other apps.
+    pub fn copy_picture(&mut self, ctx: &egui::Context, book: &Book, dark: Option<Color32>) {
+        let ids = self.with_contents(&self.selection);
+        let page = View { origin: Vec2::ZERO, zoom: 1.0 };
+        let elements: Vec<(Element, Rect)> = self
+            .elements
+            .iter()
+            .filter(|el| ids.is_empty() || ids.contains(&el.id))
+            .map(|el| {
+                // Taken out of its window, a thing is no longer cut off by it.
+                let outside = !ids.is_empty() && !ids.contains(&el.parent);
+                let clip = if outside { Rect::EVERYTHING } else { self.clip_of(&el.parent, page, Rect::EVERYTHING) };
+                (el.clone(), clip)
+            })
+            .collect();
+        if elements.is_empty() {
+            self.say(ctx, t("There is nothing on this page yet"));
+            return;
+        }
+        let draw = crate::render::copy(book, &elements, dark);
+        let (done, copying) = std::sync::mpsc::channel();
+        self.copying = Some((copying, Instant::now()));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(draw());
+            ctx.request_repaint();
+        });
+    }
+
+    /// Put the picture on the clipboard once it is drawn.
+    fn finish_copying(&mut self, ctx: &egui::Context) {
+        let Some((copying, since)) = &self.copying else { return };
+        let result = match copying.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!(t("the page is too large to draw"))),
+            Err(TryRecvError::Empty) => {
+                // Most are done before this would have been read.
+                let soon = Duration::from_millis(300);
+                match soon.checked_sub(since.elapsed()).filter(|left| !left.is_zero()) {
+                    Some(left) => ctx.request_repaint_after(left),
+                    None => show_waiting(ctx, t("Making the picture…")),
+                }
+                return;
+            }
+        };
+        self.copying = None;
+        match result {
+            Ok(picture) => {
+                ctx.copy_image(picture);
+                self.say(ctx, t("Copied as a picture"));
+            }
+            Err(e) => self.paste_error = Some(tf("Could not copy that: {e}", &[("e", &e)])),
+        }
+    }
+
+    /// Tell something for a moment at the bottom of the page.
+    fn say(&mut self, ctx: &egui::Context, what: impl Into<String>) {
+        self.said = Some((what.into(), ctx.input(|i| i.time) + 2.5));
+    }
+
+    fn show_said(&mut self, ctx: &egui::Context, painter: &Painter, p: &Palette) {
+        let Some((what, until)) = &self.said else { return };
+        let left = until - ctx.input(|i| i.time);
+        if left <= 0.0 {
+            self.said = None;
+            return;
+        }
+        ctx.request_repaint_after(Duration::from_secs_f64(left));
+        let galley = painter.layout_no_wrap(what.clone(), font(14.0), p.canvas);
+        let area = painter.clip_rect();
+        let size = galley.size() + vec2(28.0, 16.0);
+        let pill = Rect::from_center_size(area.center_bottom() - vec2(0.0, size.y / 2.0 + 20.0), size);
+        painter.rect_filled(pill, size.y / 2.0, p.text);
+        painter.galley(pill.min + vec2(14.0, 8.0), galley, p.canvas);
+    }
+
     pub fn cut_selection(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
         if self.copy_selection(ctx, book) {
             self.delete_selection(book, page);
@@ -1736,6 +1821,48 @@ impl Canvas {
         self.tool = Tool::Select;
     }
 
+    /// A grid with the cells of a table that was copied in a spreadsheet.
+    fn table(&self, ctx: &egui::Context, rows: &[Vec<String>]) -> Vec<Element> {
+        const PAD: Vec2 = vec2(8.0, 5.0);
+        let most = MOST_CELLS as usize;
+        let painter = ctx.layer_painter(egui::LayerId::background());
+        let lay = |text: &str, width: f32| painter.layout(text.to_owned(), page_font(self.font), Color32::WHITE, width).size();
+        let cells: Vec<(Cell, &String)> = rows
+            .iter()
+            .take(most)
+            .enumerate()
+            .flat_map(|(row, cells)| {
+                cells.iter().take(most).enumerate().map(move |(col, text)| ((col as u16, row as u16), text))
+            })
+            .filter(|(_, text)| !text.is_empty())
+            .collect();
+        // All cells are as large as the fullest one needs.
+        let scale = self.font / 16.0;
+        let widest = cells.iter().map(|(_, text)| lay(text, f32::INFINITY).x).fold(0.0, f32::max);
+        let width = (widest.ceil() + 2.0 + 2.0 * PAD.x).clamp(64.0 * scale, 220.0 * scale);
+        let sizes: Vec<Vec2> = cells.iter().map(|(_, text)| lay(text, width - 2.0 * PAD.x)).collect();
+        let highest = sizes.iter().map(|size| size.y).fold(0.0, f32::max);
+        let height = (highest.ceil() + 2.0 * PAD.y).max(32.0 * scale);
+
+        let mut grid = self.styled(Kind::Grid);
+        grid.grid.cols = rows[0].len().min(most) as u16;
+        grid.grid.rows = rows.len().min(most) as u16;
+        grid.w = grid.grid.cols as f32 * width;
+        grid.h = grid.grid.rows as f32 * height;
+        let area = grid.rect();
+        let mut out = vec![grid];
+        for ((cell, text), size) in cells.into_iter().zip(sizes) {
+            let mut el = self.styled(Kind::Text);
+            let size = vec2(size.x.ceil() + 1.0, size.y);
+            let at = out[0].grid.cell_rect(area, cell).center() - size / 2.0;
+            (el.x, el.y, el.w, el.h) = (at.x, at.y, size.x, size.y);
+            el.text = text.clone();
+            el.parent = out[0].id.clone();
+            out.push(el);
+        }
+        out
+    }
+
     /// Put a picture on the page. Large pictures are scaled down first so a
     /// book stays light enough to send to collaborators.
     pub fn insert_image(
@@ -1787,8 +1914,8 @@ impl Canvas {
         Ok(())
     }
 
-    /// Put on the page what was copied from this or another one, or pasted
-    /// pictures: copied ones, such as screenshots, and picture files copied in
+    /// Put on the page what was copied from this or another one, cells copied
+    /// in a spreadsheet, or pasted pictures: copied ones, such as screenshots, and picture files copied in
     /// a file manager.
     fn paste(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
         let typing_elsewhere = self.editing.is_none() && ctx.egui_wants_keyboard_input();
@@ -1810,10 +1937,14 @@ impl Canvas {
             return;
         }
         let mut copied = Vec::new();
+        let mut tables = Vec::new();
         for text in texts {
             match crate::clip::recall(&text) {
                 Some(clip) => copied.push(clip),
-                None => files.extend(picture_files(&text)),
+                None => match crate::table::rows(&text) {
+                    Some(table) => tables.push(table),
+                    None => files.extend(picture_files(&text)),
+                },
             }
         }
         // At the pointer if it is over the page, or else in the middle.
@@ -1828,6 +1959,13 @@ impl Canvas {
         for clip in copied {
             let elements = clip.unpack(book);
             self.put_copied(book, page, elements, at);
+        }
+        for table in tables {
+            let elements = self.table(ctx, &table);
+            self.put_copied(book, page, elements, at);
+            if table.len().max(table[0].len()) > MOST_CELLS as usize {
+                self.say(ctx, tf("Only the first {n} rows and columns fit in a grid", &[("n", &MOST_CELLS)]));
+            }
         }
         if pictures.is_empty() && files.is_empty() {
             return;
@@ -2237,7 +2375,7 @@ impl Canvas {
         }
     }
 
-    fn keyboard(&mut self, ctx: &egui::Context, book: &mut Book, page: &str) {
+    fn keyboard(&mut self, ctx: &egui::Context, book: &mut Book, page: &str, dark: Option<Color32>) {
         if !self.keys_enabled || self.editing.is_some() || ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -2270,6 +2408,9 @@ impl Canvas {
         let (copy, cut) = ctx.input(|i| {
             (i.events.contains(&egui::Event::Copy), i.events.contains(&egui::Event::Cut))
         });
+        if ctx.input_mut(|i| i.consume_shortcut(&COPY_PICTURE)) {
+            self.copy_picture(ctx, book, dark);
+        }
         if cut {
             self.cut_selection(ctx, book, page);
         } else if copy {
@@ -2573,11 +2714,16 @@ impl Canvas {
             }
         }
         let mut action = None;
+        let mut picture = false;
         let shortcut = |key| ctx.format_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, key));
         if self.selection.is_empty() {
             resp.context_menu(|ui| {
                 if ui.add(egui::Button::new(t("Paste")).shortcut_text(shortcut(Key::V))).clicked() {
                     action = Some(MenuAction::Paste);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new(t("Copy as picture")).shortcut_text(ctx.format_shortcut(&COPY_PICTURE))).clicked() {
+                    picture = true;
                     ui.close();
                 }
                 if ui.add(egui::Button::new(t("Select all")).shortcut_text(shortcut(Key::A))).clicked() {
@@ -2602,6 +2748,10 @@ impl Canvas {
                         action = Some(what);
                         ui.close();
                     }
+                }
+                if ui.add(egui::Button::new(t("Copy as picture")).shortcut_text(ctx.format_shortcut(&COPY_PICTURE))).clicked() {
+                    picture = true;
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button(t("Bring to front")).clicked() {
@@ -2647,7 +2797,12 @@ impl Canvas {
             None => {}
         }
 
-        self.keyboard(&ctx, book, page);
+        let dark = p.dark.then_some(p.canvas);
+        if picture {
+            self.copy_picture(&ctx, book, dark);
+        }
+        self.keyboard(&ctx, book, page, dark);
+        self.finish_copying(&ctx);
         self.paste(&ctx, book, page);
 
         // ------------------------------------------------- dropped pictures
@@ -2797,6 +2952,7 @@ impl Canvas {
         if show_minimap {
             self.minimap(ui, rect, view, p);
         }
+        self.show_said(&ctx, &painter, p);
 
         // ----------------------------------------------------- text editor
         let mut done = false;
@@ -3076,6 +3232,23 @@ pub fn rounded_polygon(corners: &[Pos2], radius: f32) -> Vec<Pos2> {
         }
     }
     out
+}
+
+/// Asks for patience. Nothing else can be used until it is gone.
+fn show_waiting(ctx: &egui::Context, what: &str) {
+    let p = theme::pal_ctx(ctx);
+    theme::fixed_dialog(ctx, "waiting", what, 280.0, |ui| {
+        ui.horizontal(|ui| {
+            let (area, _) = ui.allocate_exact_size(Vec2::splat(32.0), Sense::hover());
+            let turned = ui.input(|i| i.time) as f32 * std::f32::consts::TAU;
+            let ring = |i: u32| area.center() + Vec2::angled(turned + i as f32 * std::f32::consts::TAU / 48.0) * 12.0;
+            ui.painter().circle_stroke(area.center(), 12.0, Stroke::new(3.0, p.border_soft));
+            ui.painter().add(Shape::line((0..=14).map(ring).collect(), Stroke::new(3.0, p.accent)));
+            ui.add_space(6.0);
+            ui.label(t("Please wait a moment."));
+        });
+    });
+    ctx.request_repaint();
 }
 
 fn paint_label(painter: &Painter, area: Rect, text: &str, size: f32, color: Color32, centered: bool) {

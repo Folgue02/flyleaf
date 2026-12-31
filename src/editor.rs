@@ -1725,7 +1725,7 @@ impl Editor {
         list.extend(some(has_page, &[NewSubsection, RenameSection, DeleteSection, InsertPicture]));
         list.extend(some(self.book.can_undo(), &[Undo]));
         list.extend(some(self.book.can_redo(), &[Redo]));
-        list.extend(some(has_page, &[SelectAll, Paste]));
+        list.extend(some(has_page, &[SelectAll, Paste, CopyPicture]));
         list.extend(some(selected, &[CopySelection, CutSelection, Duplicate, DeleteSelection]));
         list.extend([ZoomIn, ZoomOut, ResetView, Comments]);
         list.extend(some(self.session.is_some(), &[Chat]));
@@ -1769,6 +1769,10 @@ impl Editor {
             Command::SelectAll => self.canvas.select_all(),
             Command::CopySelection => {
                 self.canvas.copy_selection(ctx, &self.book);
+            }
+            Command::CopyPicture => {
+                let p = theme::pal_ctx(ctx);
+                self.canvas.copy_picture(ctx, &self.book, p.dark.then_some(p.canvas));
             }
             Command::CutSelection => {
                 if let Some(page) = page {

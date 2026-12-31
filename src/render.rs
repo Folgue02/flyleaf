@@ -1,6 +1,6 @@
 //! Draws a page to a picture without a window: the page is written as SVG and
-//! rasterized. Used to show pages to AI assistants.
-//! Always uses the light theme, since the result is read on its own.
+//! rasterized. Used to show pages to AI assistants, always in the light theme as
+//! the result is read on its own, and to copy them as pictures.
 
 use std::fmt::Write as _;
 use std::sync::{Arc, OnceLock};
@@ -42,21 +42,48 @@ enum Down {
     Middle,
 }
 
-/// Break text into lines that fit `width`, estimating glyph widths.
+/// How wide a piece of text is on the page.
+fn measure(text: &str, size: f32) -> f32 {
+    static FACE: OnceLock<Option<ttf_parser::Face<'static>>> = OnceLock::new();
+    let face = FACE.get_or_init(|| ttf_parser::Face::parse(crate::theme::PATRICK_HAND, 0).ok());
+    let em = |c: char| {
+        let known = face.as_ref().and_then(|face| {
+            let advance = face.glyph_hor_advance(face.glyph_index(c)?)?;
+            Some(advance as f32 / face.units_per_em() as f32)
+        });
+        // Characters of other scripts come from other fonts.
+        known.unwrap_or(if c.is_ascii() || c.is_alphabetic() && (c as u32) < 0x1100 { 0.5 } else { 1.0 })
+    };
+    text.chars().map(em).sum::<f32>() * size * crate::theme::PAGE_FONT_SCALE
+}
+
+/// Break text into lines that fit `width`.
 fn wrap(text: &str, width: f32, size: f32) -> Vec<String> {
-    let per_line = ((width / (size * 0.48)).floor() as usize).max(4);
+    // Rounding must not break a text whose box was fitted to it.
+    let width = width + size * 0.1;
     let mut lines = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
         for word in paragraph.split(' ') {
-            let extra = usize::from(!line.is_empty());
-            if !line.is_empty() && line.chars().count() + extra + word.chars().count() > per_line {
+            if !line.is_empty() && measure(&format!("{line} {word}"), size) > width {
                 lines.push(std::mem::take(&mut line));
             }
             if !line.is_empty() {
                 line.push(' ');
             }
-            line.push_str(word);
+            if measure(word, size) <= width {
+                line.push_str(word);
+                continue;
+            }
+            // Longer than a whole line, so it is cut where the line ends.
+            for c in word.chars() {
+                line.push(c);
+                if line.chars().count() > 1 && measure(&line, size) > width {
+                    line.pop();
+                    lines.push(std::mem::take(&mut line));
+                    line.push(c);
+                }
+            }
         }
         lines.push(line);
     }
@@ -137,16 +164,15 @@ fn formatted(out: &mut String, area: Rect, text: &str, size: f32, color: &str) {
         let heading = matches!(line.kind, Kind::Heading(_));
         // Words, each with the look of the piece it comes from.
         let words = line.spans.iter().flat_map(|span| span.text.split_inclusive(' ').map(move |word| (span, word)));
-        let per_line = (((area.right() - x) / (big * 0.48)).floor() as usize).max(4);
+        let room = (area.right() - x).max(big * 2.0) + big * 0.1;
         let mut rows = vec![String::new()];
-        let mut used = 0;
+        let mut used = 0.0;
         for (span, word) in words {
-            let length = word.trim_end().chars().count();
-            if used > 0 && used + length > per_line {
+            if used > 0.0 && used + measure(word.trim_end(), big) > room {
                 rows.push(String::new());
-                used = 0;
+                used = 0.0;
             }
-            used += word.chars().count();
+            used += measure(word, big);
             let mut look = String::new();
             if span.bold || heading {
                 // The page's typeface has no bold of its own.
@@ -228,7 +254,7 @@ pub fn picture(book: &Book, el: &Element) -> Result<(&'static str, Vec<u8>)> {
     }
 }
 
-fn element(out: &mut String, book: &Book, el: &Element) {
+fn element(out: &mut String, book: &Book, el: &Element, look: &Look) {
     let r = el.rect();
     let (x, y, w, h) = (r.left(), r.top(), r.width(), r.height());
     let ink = hex(el.stroke);
@@ -271,9 +297,10 @@ fn element(out: &mut String, book: &Book, el: &Element) {
                 let _ = writeln!(out, r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{ink}" stroke-width="{}" stroke-opacity="0.7"/>"#, a.x, a.y, b.x, b.y, sw * 0.5);
             }
             let _ = writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="{ink}" stroke-width="{sw}"/>"#);
-            // Always named, so that Claude can say which cell it means.
+            // Named for Claude in any case, so that it can say which one it means.
+            let named = look.names || el.grid.names;
             let letter = (el.grid.cell_size(r).min_elem() * 0.2).min(12.0);
-            for (col, row) in (0..el.grid.cols).flat_map(|col| (0..el.grid.rows).map(move |row| (col, row))).filter(|_| letter >= 4.0) {
+            for (col, row) in (0..el.grid.cols).flat_map(|col| (0..el.grid.rows).map(move |row| (col, row))).filter(|_| named && letter >= 4.0) {
                 let at = el.grid.cell_rect(r, (col, row)).min;
                 let _ = writeln!(out, r#"<text x="{}" y="{}" font-size="{letter}" fill="{WEAK}">{}</text>"#, at.x + letter * 0.3, at.y + letter * 1.2, crate::grid::cell_name((col, row)));
             }
@@ -327,7 +354,9 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             text_block(out, area, text, el.font, &ink, Across::Left, Down::Top);
         }
         Kind::Doc => {
-            let paper = el.fill.map(hex).unwrap_or_else(|| "#F6F6F6".to_owned());
+            // On a dark page notes are a little lighter than it.
+            let plain = if look.dark.is_some() { "#D6D6D6" } else { "#F6F6F6" };
+            let paper = el.fill.map(hex).unwrap_or_else(|| plain.to_owned());
             let _ = writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{paper}"/>"#);
             let text_ink = el.fill.map_or(ink, |fill| hex(crate::canvas::doc_ink(el.stroke, fill)));
             formatted(out, r.shrink(crate::canvas::DOC_PAD), text, el.font, &text_ink);
@@ -434,18 +463,52 @@ fn element(out: &mut String, book: &Book, el: &Element) {
     }
 }
 
-/// The page as an SVG document, with its pixel size.
-pub fn svg(book: &Book, page: &str, family: &str) -> (String, u32, u32) {
-    let els = book.elements(page);
+/// What a picture is for.
+struct Look {
+    /// Name the cells of all grids.
+    names: bool,
+    /// The colour of the page, if it is a dark one.
+    dark: Option<Color32>,
+    /// Longest side in pixels.
+    most: f32,
+}
+
+/// Colours as they show on a dark page. All of them are attributes, and there
+/// is no `="` in the texts, where quotes are written as `&quot;`.
+fn darkened(svg: &str) -> String {
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    while let Some(at) = rest.find("=\"#") {
+        let (before, color) = rest.split_at(at + 3);
+        out.push_str(before);
+        let length = color.find('"').unwrap_or(0);
+        let digits = u32::from_str_radix(&color[..length], 16).ok().filter(|_| length == 6 || length == 8);
+        match digits {
+            Some(digits) => {
+                let [r, g, b, a] = if length == 8 { digits } else { digits << 8 | 0xFF }.to_be_bytes();
+                let shown = crate::canvas::adapt(Color32::from_rgba_unmultiplied(r, g, b, a), true);
+                out.push_str(&hex(shown)[1..]);
+            }
+            None => out.push_str(&color[..length]),
+        }
+        rest = &color[length..];
+    }
+    out + rest
+}
+
+/// Elements as an SVG document, with its pixel size. Each comes with the part
+/// of the page it shows in, since windows cut off what is in them.
+fn svg(book: &Book, els: &[(Element, Rect)], look: &Look) -> (String, u32, u32) {
     let bounds = els
         .iter()
-        .map(|el| el.rect().expand(el.width + 2.0))
+        .map(|(el, clip)| el.rect().expand(el.width + 2.0).intersect(*clip))
+        .filter(Rect::is_positive)
         .reduce(|a, b| a.union(b))
         .map(|r| r.expand(24.0))
         .unwrap_or(Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 400.0)));
     let side = bounds.width().max(bounds.height()).max(1.0);
     // Small pages are enlarged a little so text stays legible; big ones shrink.
-    let scale = (MAX_SIDE / side).clamp(0.02, 2.0);
+    let scale = (look.most / side).clamp(0.02, 2.0);
     let (pw, ph) = ((bounds.width() * scale).ceil().max(1.0), (bounds.height() * scale).ceil().max(1.0));
     let mut out = String::new();
     let _ = writeln!(
@@ -455,53 +518,116 @@ pub fn svg(book: &Book, page: &str, family: &str) -> (String, u32, u32) {
         bounds.top(),
         bounds.width(),
         bounds.height(),
-        esc(family)
+        esc(family())
     );
+    // Adapted to the dark theme along with the rest, and that undoes itself.
+    let paper = hex(look.dark.map_or(Color32::WHITE, |paper| crate::canvas::adapt(paper, true)));
     let _ = writeln!(
         out,
-        r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#FFFFFF"/>"##,
+        r##"<rect x="{}" y="{}" width="{}" height="{}" fill="{paper}"/>"##,
         bounds.left(),
         bounds.top(),
         bounds.width(),
         bounds.height()
     );
-    for el in &els {
-        element(&mut out, book, el);
+    for (i, (el, clip)) in els.iter().enumerate() {
+        if *clip == Rect::EVERYTHING {
+            element(&mut out, book, el, look);
+            continue;
+        }
+        let (x, y, w, h) = (clip.left(), clip.top(), clip.width().max(0.0), clip.height().max(0.0));
+        let _ = writeln!(out, r##"<clipPath id="c{i}"><rect x="{x}" y="{y}" width="{w}" height="{h}"/></clipPath><g clip-path="url(#c{i})">"##);
+        element(&mut out, book, el, look);
+        out.push_str("</g>\n");
     }
     out.push_str("</svg>\n");
+    let out = if look.dark.is_some() { darkened(&out) } else { out };
     (out, pw as u32, ph as u32)
+}
+
+/// The name the page font has in its file.
+fn family() -> &'static str {
+    static FAMILY: OnceLock<String> = OnceLock::new();
+    FAMILY.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_font_data(crate::theme::PATRICK_HAND.to_vec());
+        let name = db.faces().next().and_then(|face| face.families.first().map(|f| f.0.clone()));
+        name.unwrap_or_else(|| "sans-serif".to_owned())
+    })
 }
 
 /// Fonts for rendering: the page font first, so pictures look like the page on
 /// every computer, then the interface and system fonts for other characters.
-fn fonts() -> &'static (Arc<usvg::fontdb::Database>, String) {
-    static FONTS: OnceLock<(Arc<usvg::fontdb::Database>, String)> = OnceLock::new();
+fn fonts() -> &'static Arc<usvg::fontdb::Database> {
+    static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONTS.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
         db.load_font_data(crate::theme::PATRICK_HAND.to_vec());
-        let family = db
-            .faces()
-            .next()
-            .and_then(|face| face.families.first().map(|f| f.0.clone()))
-            .unwrap_or_else(|| "sans-serif".to_owned());
         db.load_font_data(epaint_default_fonts::UBUNTU_LIGHT.to_vec());
         db.load_font_data(epaint_default_fonts::HACK_REGULAR.to_vec());
         db.load_system_fonts();
-        db.set_sans_serif_family(family.clone());
-        (Arc::new(db), family)
+        db.set_sans_serif_family(family());
+        Arc::new(db)
     })
 }
 
-/// The page as a PNG picture.
+/// The page as a PNG picture, for AI assistants.
 pub fn png(book: &Book, page: &str) -> Result<Vec<u8>> {
-    let (db, family) = fonts();
-    let (svg, w, h) = svg(book, page, family);
-    let options = usvg::Options { font_family: family.clone(), ..Default::default() };
-    let db = db.clone();
+    let els: Vec<(Element, Rect)> = book.elements(page).into_iter().map(|el| (el, Rect::EVERYTHING)).collect();
+    let (svg, w, h) = svg(book, &els, &Look { names: true, dark: None, most: MAX_SIDE });
+    draw(&svg, w, h)?.encode_png().map_err(|e| anyhow!("{e}"))
+}
+
+/// Elements as a picture for the clipboard, with the colours they have on
+/// screen: `dark` is the colour of the page if it is a dark one. Drawing takes
+/// a moment, so that is left to what this returns, which needs no book.
+pub fn copy(
+    book: &Book,
+    els: &[(Element, Rect)],
+    dark: Option<Color32>,
+) -> impl FnOnce() -> Result<egui::ColorImage> + Send + 'static {
+    // Sharp enough to read when shared, and no larger than chats take.
+    let (svg, w, h) = svg(book, els, &Look { names: false, dark, most: 4000.0 });
+    move || {
+        let drawn = draw(&svg, w, h)?;
+        let size = [drawn.width() as usize, drawn.height() as usize];
+        Ok(egui::ColorImage::from_rgba_premultiplied(size, drawn.data()))
+    }
+}
+
+fn draw(svg: &str, w: u32, h: u32) -> Result<tiny_skia::Pixmap> {
+    let options = usvg::Options { font_family: family().to_owned(), ..Default::default() };
+    let db = fonts().clone();
     let resolver = usvg::FontdbResolver::new(move || db);
     let resolvers = usvg::Resolvers { font: &resolver, ..usvg::Resolvers::default() };
-    let tree = usvg::Tree::from_str(&svg, &options, &resolvers).map_err(|e| anyhow!("{e}"))?;
+    let tree = usvg::Tree::from_str(svg, &options, &resolvers).map_err(|e| anyhow!("{e}"))?;
     let mut pixmap = tiny_skia::Pixmap::new(w.max(1), h.max(1)).ok_or_else(|| anyhow!(t("the page is too large to draw")))?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
-    pixmap.encode_png().map_err(|e| anyhow!("{e}"))
+    Ok(pixmap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_break_where_they_do_on_the_page() {
+        assert!(measure("mmmm", 16.0) > measure("iiii", 16.0) * 1.5);
+        let text = "Everyone hides a treasure";
+        let width = measure(text, 16.0);
+        assert_eq!(wrap(text, width, 16.0), [text]);
+        assert_eq!(wrap(text, width * 0.9, 16.0), ["Everyone hides a", "treasure"]);
+        assert!(wrap("Donaudampfschifffahrt", 40.0, 16.0).len() > 2);
+        assert_eq!(wrap("a\n\nb", 40.0, 16.0), ["a", "", "b"]);
+    }
+
+    #[test]
+    fn dark_colours() {
+        let svg = r##"<a fill="#FFFFFF" stroke="#1E1E1E66"><t>x=&quot;#FFFFFF&quot; #FFFFFF ñ</t></a>"##;
+        let dark = r##"<a fill="#000000" stroke="#E1E1E166"><t>x=&quot;#FFFFFF&quot; #FFFFFF ñ</t></a>"##;
+        // Rounding of see-through colours may be off by a little.
+        let same = darkened(svg);
+        assert_eq!(same.len(), dark.len());
+        assert!(same.starts_with(r##"<a fill="#000000" stroke="#E"##) && same.ends_with(&dark[29..]), "{same}");
+    }
 }

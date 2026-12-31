@@ -8,6 +8,7 @@ use crate::i18n::t;
 use crate::keys::Action;
 use crate::settings::Settings;
 
+pub const COPY_PICTURE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::C);
 pub const FIND_PLACE: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND, Key::P);
 pub const FIND_ACTION: KeyboardShortcut = KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::P);
 
@@ -38,6 +39,7 @@ pub enum Command {
     Redo,
     SelectAll,
     CopySelection,
+    CopyPicture,
     CutSelection,
     Paste,
     Duplicate,
@@ -96,6 +98,7 @@ impl Command {
             Redo => (icons::ARROW_U_UP_RIGHT, t("Redo")),
             SelectAll => (icons::SELECTION_ALL, t("Select all")),
             CopySelection => (icons::COPY, t("Copy")),
+            CopyPicture => (icons::CAMERA, t("Copy as picture")),
             CutSelection => (icons::SCISSORS, t("Cut")),
             Paste => (icons::CLIPBOARD, t("Paste")),
             Duplicate => (icons::COPY, t("Duplicate")),
@@ -122,6 +125,7 @@ impl Command {
             Redo => command(egui::Key::Y),
             SelectAll => command(egui::Key::A),
             CopySelection => command(egui::Key::C),
+            CopyPicture => Some(COPY_PICTURE),
             CutSelection => command(egui::Key::X),
             Paste => command(egui::Key::V),
             Duplicate => command(egui::Key::D),

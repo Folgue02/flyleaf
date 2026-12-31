@@ -23,6 +23,7 @@
 //! - `net`      peer-to-peer sessions over iroh
 //! - `pen`      how hard the pens of tablets are pressed
 //! - `picker`   file pickers that do not hold up the window
+//! - `table`    cells copied in a spreadsheet
 //! - `theme`    the Windows 7 flavoured light/dark skin and custom widgets
 //! - `settings` user preferences and data locations
 //! - `settings_dialog` the Settings window
@@ -57,6 +58,7 @@ mod render;
 mod settings;
 mod settings_dialog;
 mod sound;
+mod table;
 mod theme;
 mod welcome;
 
