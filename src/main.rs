@@ -12,6 +12,7 @@
 //! - `connections` the buttons for that
 //! - `export`   pages, sections and books described in Markdown, for `mcp`
 //! - `fit`      what bars leave out when the window is small
+//! - `grid`     the cells of grids
 //! - `finder`   the box that finds pages and actions as you type
 //! - `fuzzy`    the matching behind it
 //! - `commands` the actions it offers
@@ -20,7 +21,9 @@
 //! - `library`  folders for the books on this computer
 //! - `keys`     tool shortcuts and keyboard layouts
 //! - `net`      peer-to-peer sessions over iroh
+//! - `pen`      how hard the pens of tablets are pressed
 //! - `picker`   file pickers that do not hold up the window
+//! - `table`    cells copied in a spreadsheet
 //! - `theme`    the Windows 7 flavoured light/dark skin and custom widgets
 //! - `settings` user preferences and data locations
 //! - `settings_dialog` the Settings window
@@ -41,6 +44,7 @@ mod finder;
 mod fit;
 mod flood;
 mod fuzzy;
+mod grid;
 mod handover;
 mod i18n;
 mod keys;
@@ -48,11 +52,13 @@ mod library;
 mod markdown;
 mod mcp;
 mod net;
+mod pen;
 mod picker;
 mod render;
 mod settings;
 mod settings_dialog;
 mod sound;
+mod table;
 mod theme;
 mod welcome;
 

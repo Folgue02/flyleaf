@@ -29,6 +29,7 @@ use loro::{
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{t, tf};
+use crate::grid::{Cell, Grid, MOST_CELLS};
 use crate::settings::books_dir;
 
 pub fn now_ms() -> i64 {
@@ -55,7 +56,8 @@ pub enum Kind {
     Text,
     /// A note with formatting, written as Markdown.
     Doc,
-    Note,
+    /// Cells to put things in, such as a game board.
+    Grid,
     Image,
     UiWindow,
     UiButton,
@@ -81,7 +83,7 @@ impl Kind {
             Kind::Arrow => "arrow",
             Kind::Text => "text",
             Kind::Doc => "doc",
-            Kind::Note => "note",
+            Kind::Grid => "grid",
             Kind::Image => "image",
             Kind::UiWindow => "ui-window",
             Kind::UiButton => "ui-button",
@@ -106,8 +108,9 @@ impl Kind {
             "line" => Kind::Line,
             "arrow" => Kind::Arrow,
             "text" => Kind::Text,
-            "doc" => Kind::Doc,
-            "note" => Kind::Note,
+            // Sticky notes, from before 0.5: see `from_sticky_note`.
+            "doc" | "note" => Kind::Doc,
+            "grid" => Kind::Grid,
             "image" => Kind::Image,
             "ui-window" => Kind::UiWindow,
             "ui-button" => Kind::UiButton,
@@ -133,7 +136,7 @@ impl Kind {
     pub fn has_text(self) -> bool {
         !matches!(
             self,
-            Kind::Stroke | Kind::Line | Kind::Arrow | Kind::Image | Kind::UiSlider | Kind::UiProgress
+            Kind::Stroke | Kind::Line | Kind::Arrow | Kind::Image | Kind::Grid | Kind::UiSlider | Kind::UiProgress
         )
     }
 
@@ -144,8 +147,8 @@ impl Kind {
             Kind::Rect
                 | Kind::Ellipse
                 | Kind::Diamond
-                | Kind::Note
                 | Kind::Doc
+                | Kind::Grid
                 | Kind::UiWindow
                 | Kind::UiPanel
                 | Kind::UiTabs
@@ -154,7 +157,7 @@ impl Kind {
 
     /// Paper to write on: always solid, and filled as a whole.
     pub fn is_paper(self) -> bool {
-        matches!(self, Kind::Note | Kind::Doc)
+        self == Kind::Doc
     }
 
     pub fn is_widget(self) -> bool {
@@ -192,7 +195,7 @@ impl Kind {
             Kind::Arrow => "Arrow",
             Kind::Text => "Text",
             Kind::Doc => "Formatted note",
-            Kind::Note => "Sticky note",
+            Kind::Grid => "Grid",
             Kind::Image => "Picture",
             Kind::UiWindow => "Window",
             Kind::UiButton => "Button",
@@ -211,6 +214,12 @@ impl Kind {
     /// Containers hold whatever is dropped inside them: move the container
     /// and its contents come along.
     pub fn is_container(self) -> bool {
+        self.confines() || self == Kind::Grid
+    }
+
+    /// Containers that keep their contents in: they are cut off at the edge,
+    /// and only leave with Alt held. Things come and go freely on a grid.
+    pub fn confines(self) -> bool {
         matches!(self, Kind::UiWindow | Kind::UiPanel | Kind::UiTabs)
     }
 }
@@ -235,6 +244,9 @@ pub struct Element {
     pub text: String,
     /// Freehand points, normalised to the element box (0..1).
     pub points: Vec<[f32; 2]>,
+    /// How hard the pen was pressed at each of the points (0..255), or empty
+    /// for lines that are equally wide all along.
+    pub pressure: Vec<u8>,
     /// Key into the book's blob store (images).
     pub blob: String,
     /// Id of the container this element sits in, or empty.
@@ -244,6 +256,8 @@ pub struct Element {
     pub value: f32,
     /// Widget drawn greyed out.
     pub disabled: bool,
+    /// The cells, if this is a grid.
+    pub grid: Grid,
 }
 
 impl Element {
@@ -262,10 +276,12 @@ impl Element {
             z: 0.0,
             text: String::new(),
             points: Vec::new(),
+            pressure: Vec::new(),
             blob: String::new(),
             parent: String::new(),
             value: kind.default_value(),
             disabled: false,
+            grid: Grid::default(),
         }
     }
 
@@ -365,6 +381,14 @@ fn child_or_new(map: &LoroMap, key: &str) -> Option<LoroMap> {
     child_map(map, key).or_else(|| map.insert_container(key, LoroMap::new()).ok())
 }
 
+/// Sticky notes became formatted notes. They keep the colours they showed:
+/// yellow paper unless they were filled, and an ink that suited it.
+fn from_sticky_note(el: &mut Element) {
+    let paper = el.fill.unwrap_or(Color32::from_rgb(0xFF, 0xF2, 0xA8));
+    el.fill = Some(paper);
+    el.stroke = crate::canvas::note_ink(paper);
+}
+
 /// Write only when the value actually changes, so no-op edits create no
 /// history and no network traffic.
 fn set(map: &LoroMap, key: &str, value: impl Into<LoroValue>) {
@@ -377,10 +401,44 @@ fn set(map: &LoroMap, key: &str, value: impl Into<LoroValue>) {
     let _ = map.insert(key, value);
 }
 
+/// Every coloured cell is stored by itself, so that two people can colour
+/// different ones at the same time.
+const CELL: &str = "cell:";
+
+fn grid_from_value(v: &LoroValue) -> Grid {
+    let count = |key| i64_of(v, key).map(|n| n.clamp(1, MOST_CELLS as i64) as u16);
+    let cell = |(key, color): (&String, &LoroValue)| {
+        let (col, row) = key.strip_prefix(CELL)?.split_once(',')?;
+        let LoroValue::I64(color) = color else { return None };
+        Some(((col.parse().ok()?, row.parse().ok()?), unpack_color(*color)))
+    };
+    let usual = Grid::default();
+    Grid {
+        cols: count("cols").unwrap_or(usual.cols),
+        rows: count("rows").unwrap_or(usual.rows),
+        names: matches!(field(v, "names"), Some(LoroValue::Bool(true))),
+        cells: entries(v).into_iter().filter_map(cell).collect(),
+    }
+}
+
+fn put_grid(m: &LoroMap, grid: &Grid) {
+    set(m, "cols", grid.cols as i64);
+    set(m, "rows", grid.rows as i64);
+    set(m, "names", grid.names);
+    let old = grid_from_value(&m.get_value());
+    for cell in old.cells.keys().filter(|cell| !grid.cells.contains_key(cell)) {
+        let _ = m.delete(&format!("{CELL}{},{}", cell.0, cell.1));
+    }
+    for ((col, row), color) in &grid.cells {
+        set(m, &format!("{CELL}{col},{row}"), pack_color(*color));
+    }
+}
+
 fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
-    let kind = Kind::parse(&str_of(v, "kind"))?;
+    let name = str_of(v, "kind");
+    let kind = Kind::parse(&name)?;
     let fill = i64_of(v, "fill").filter(|f| *f >= 0).map(unpack_color);
-    Some(Element {
+    let mut el = Element {
         id: id.to_owned(),
         kind,
         x: f64_of(v, "x") as f32,
@@ -394,6 +452,8 @@ fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
         z: f64_of(v, "z"),
         text: str_of(v, "text"),
         points: unpack_points(&bytes_of(v, "pts")),
+        // Lines from before pens were felt are even.
+        pressure: bytes_of(v, "press").to_vec(),
         blob: str_of(v, "blob"),
         parent: str_of(v, "parent"),
         // Widgets made before state existed keep the look they had.
@@ -402,7 +462,12 @@ fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
             None => kind.default_value(),
         },
         disabled: matches!(field(v, "disabled"), Some(LoroValue::Bool(true))),
-    })
+        grid: if kind == Kind::Grid { grid_from_value(v) } else { Grid::default() },
+    };
+    if name == "note" {
+        from_sticky_note(&mut el);
+    }
+    Some(el)
 }
 
 // ------------------------------------------------------------------ outline
@@ -706,7 +771,16 @@ impl Book {
         self.outbox.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
 
+    /// Between `true` and `false`, all that is done here is undone at once.
+    pub fn undo_together(&mut self, on: bool) {
+        self.undo.group_end();
+        if on {
+            let _ = self.undo.group_start();
+        }
+    }
+
     pub fn undo(&mut self) {
+        self.undo.group_end();
         self.doc.commit();
         if self.undo.undo().unwrap_or(false) {
             self.commit();
@@ -968,11 +1042,17 @@ impl Book {
             set(&m, "value", el.value as f64);
             set(&m, "disabled", el.disabled);
         }
+        if el.kind == Kind::Grid {
+            put_grid(&m, &el.grid);
+        }
         if !el.blob.is_empty() {
             set(&m, "blob", el.blob.as_str());
         }
         if !el.points.is_empty() {
             set(&m, "pts", pack_points(&el.points));
+        }
+        if !el.pressure.is_empty() {
+            set(&m, "press", el.pressure.clone());
         }
         let text = match m.get("text") {
             Some(ValueOrContainer::Container(Container::Text(t))) => Some(t),
@@ -1231,6 +1311,20 @@ pub struct ElementWire {
     parent: String,
     value: f32,
     disabled: bool,
+    /// Absent in what older versions copied.
+    #[serde(default)]
+    grid: Option<GridWire>,
+    /// Absent in what older versions copied.
+    #[serde(default)]
+    pressure: Vec<u8>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct GridWire {
+    cols: u16,
+    rows: u16,
+    names: bool,
+    cells: Vec<(Cell, [u8; 4])>,
 }
 
 impl From<&Element> for ElementWire {
@@ -1249,6 +1343,13 @@ impl From<&Element> for ElementWire {
             parent: el.parent.clone(),
             value: el.value,
             disabled: el.disabled,
+            grid: (el.kind == Kind::Grid).then(|| GridWire {
+                cols: el.grid.cols,
+                rows: el.grid.rows,
+                names: el.grid.names,
+                cells: el.grid.cells.iter().map(|(cell, c)| (*cell, c.to_srgba_unmultiplied())).collect(),
+            }),
+            pressure: el.pressure.clone(),
         }
     }
 }
@@ -1256,7 +1357,7 @@ impl From<&Element> for ElementWire {
 impl ElementWire {
     pub fn to_element(&self) -> Option<Element> {
         let color = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-        Some(Element {
+        let mut el = Element {
             id: self.id.clone(),
             kind: Kind::parse(&self.kind)?,
             x: self.rect[0],
@@ -1270,10 +1371,102 @@ impl ElementWire {
             z: f64::MAX,
             text: self.text.clone(),
             points: self.points.clone(),
+            pressure: self.pressure.clone(),
             blob: self.blob.clone(),
             parent: self.parent.clone(),
             value: self.value,
             disabled: self.disabled,
-        })
+            grid: self.grid.as_ref().map_or_else(Grid::default, |grid| Grid {
+                cols: grid.cols.clamp(1, MOST_CELLS),
+                rows: grid.rows.clamp(1, MOST_CELLS),
+                names: grid.names,
+                cells: grid.cells.iter().map(|(cell, c)| (*cell, color(*c))).collect(),
+            }),
+        };
+        if self.kind == "note" {
+            from_sticky_note(&mut el);
+        }
+        Some(el)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn painting_is_undone_at_once() {
+        let mut book = Book::create("a").unwrap();
+        let page = book.outline()[0].pages[0].id.clone();
+        let mut el = Element::new(Kind::Grid);
+        book.put_element(&page, &el);
+        book.commit();
+        book.undo_together(true);
+        for col in 0..3 {
+            el.grid.cells.insert((col, 0), Color32::RED);
+            book.put_element(&page, &el);
+            book.commit();
+            // Longer than what is undone together anyway.
+            std::thread::sleep(std::time::Duration::from_millis(450));
+        }
+        book.undo_together(false);
+        book.undo();
+        assert_eq!(book.elements(&page).len(), 1);
+        assert!(book.elements(&page)[0].grid.cells.is_empty());
+        book.redo();
+        assert_eq!(book.elements(&page)[0].grid.cells.len(), 3);
+    }
+
+    #[test]
+    fn grids_are_stored() {
+        let mut book = Book::create("a").unwrap();
+        let page = book.outline()[0].pages[0].id.clone();
+        let mut el = Element::new(Kind::Grid);
+        let red = Color32::from_rgb(0xE0, 0x31, 0x31);
+        el.grid = Grid { cols: 9, rows: 3, names: true, cells: [((8, 2), red), ((0, 0), red)].into() };
+        book.put_element(&page, &el);
+        assert_eq!(book.elements(&page)[0].grid, el.grid);
+        assert_eq!(ElementWire::from(&el).to_element().unwrap().grid, el.grid);
+        el.grid.cells.remove(&(0, 0));
+        book.put_element(&page, &el);
+        assert_eq!(book.elements(&page)[0].grid, el.grid);
+        // Copied by a version without grids.
+        let old = serde_json::to_value(ElementWire::from(&Element::new(Kind::Rect))).unwrap();
+        let mut old = old.as_object().unwrap().clone();
+        old.remove("grid");
+        assert!(serde_json::from_value::<ElementWire>(old.into()).unwrap().to_element().is_some());
+    }
+
+    #[test]
+    fn pen_pressure_is_stored() {
+        let mut book = Book::create("a").unwrap();
+        let page = book.outline()[0].pages[0].id.clone();
+        let mut el = Element::new(Kind::Stroke);
+        el.points = vec![[0.0, 0.0], [1.0, 1.0]];
+        // Drawn with a mouse, or by a version that did not feel pens.
+        book.put_element(&page, &el);
+        assert!(book.elements(&page)[0].pressure.is_empty());
+        el.pressure = vec![20, 250];
+        book.put_element(&page, &el);
+        assert_eq!(book.elements(&page)[0].pressure, el.pressure);
+        assert_eq!(ElementWire::from(&el).to_element().unwrap().pressure, el.pressure);
+        let mut old = serde_json::to_value(ElementWire::from(&el)).unwrap();
+        old.as_object_mut().unwrap().remove("pressure");
+        assert!(serde_json::from_value::<ElementWire>(old).unwrap().to_element().unwrap().pressure.is_empty());
+    }
+
+    #[test]
+    fn sticky_notes_become_formatted_notes() {
+        let old = |fill: Option<Color32>| {
+            let mut wire = ElementWire::from(&Element { fill, text: "a".to_owned(), ..Element::new(Kind::Doc) });
+            wire.kind = "note".to_owned();
+            wire.to_element().unwrap()
+        };
+        let plain = old(None);
+        assert_eq!((plain.kind, plain.text.as_str()), (Kind::Doc, "a"));
+        assert_eq!(plain.fill, Some(Color32::from_rgb(0xFF, 0xF2, 0xA8)));
+        assert_eq!(plain.stroke, Color32::from_rgb(0x2B, 0x2B, 0x2B));
+        let dark = Color32::from_rgb(0x20, 0x30, 0x60);
+        assert_eq!((old(Some(dark)).fill, old(Some(dark)).stroke), (Some(dark), Color32::from_rgb(0xF5, 0xF5, 0xF5)));
     }
 }

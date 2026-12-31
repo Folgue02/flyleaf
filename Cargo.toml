@@ -17,6 +17,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 base64 = "0.22"
 resvg = "0.51"
+ttf-parser = "0.25"
 epaint_default_fonts = "0.38"
 postcard = { version = "1", features = ["use-std"] }
 blake3 = "1"
@@ -28,6 +29,15 @@ rodio = { version = "0.20", default-features = false }
 rand = "0.10"
 sys-locale = "0.3"
 anyhow = "1"
+
+# Pen tablets, which winit leaves out on Linux. All of these are what winit
+# itself is built on.
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+rustix = { version = "1", features = ["event"] }
+wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+x11rb = { version = "0.13", features = ["xinput"] }
 
 [profile.dev.package."*"]
 opt-level = 2

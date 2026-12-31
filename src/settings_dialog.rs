@@ -370,6 +370,10 @@ impl SettingsDialog {
         heading(ui, t("Mouse wheel"));
         theme::radio(ui, &mut self.draft.wheel_zooms, false, t("Moves the page (hold Ctrl to zoom)"));
         theme::radio(ui, &mut self.draft.wheel_zooms, true, t("Zooms in and out"));
+        ui.add_space(8.0);
+
+        heading(ui, t("Pen tablet"));
+        theme::checkbox(ui, &mut self.draft.pen_pressure, t("Press harder for thicker lines"));
     }
 
     /// While an action waits for its key, take the next key press for it.

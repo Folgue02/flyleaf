@@ -79,6 +79,8 @@ pub struct Settings {
     pub double_click_text: bool,
     /// The mouse wheel zooms the page instead of moving it.
     pub wheel_zooms: bool,
+    /// Lines get thicker when the pen of a tablet is pressed harder.
+    pub pen_pressure: bool,
     pub show_cursors: bool,
     /// Show what others are drawing before they let go of the mouse.
     pub show_drafts: bool,
@@ -127,11 +129,12 @@ impl Default for Settings {
             text_size: 16.0,
             double_click_text: true,
             wheel_zooms: false,
+            pen_pressure: true,
             show_cursors: true,
             show_drafts: true,
             recent_colors: Vec::new(),
             keymap: Keymap::default(),
-            keymap_revision: 2,
+            keymap_revision: 4,
             layout: None,
             seen_layout: Layout::English,
             avatar: Vec::new(),
@@ -181,7 +184,13 @@ impl Settings {
         if revision < 2 {
             settings.keymap.introduce(Action::Tool(Tool::Doc));
         }
-        settings.keymap_revision = 2;
+        if revision < 3 {
+            settings.keymap.inherit("Note", Action::Tool(Tool::Doc));
+        }
+        if revision < 4 {
+            settings.keymap.introduce(Action::Tool(Tool::Grid));
+        }
+        settings.keymap_revision = 4;
         settings.avatar = std::fs::read(avatar_path()).unwrap_or_default();
         settings
     }
