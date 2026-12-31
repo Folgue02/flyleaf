@@ -16,10 +16,11 @@ use crate::editor::{Editor, EditorOut};
 use crate::finder::{self, Entry, Finder};
 use crate::fit::{Part, Show, fit};
 use crate::net::{ChatLine, Msg, NetEvent, Session};
+use crate::pen::Pens;
 use crate::picker::Picker;
 use crate::i18n::{t, tf};
 use crate::keys::LayoutWatcher;
-use crate::library::{Folder, Item, Library};
+use crate::library::{self, Folder, Item, Library};
 use crate::settings::{Settings, ThemeChoice};
 use crate::settings_dialog::{Outcome, SettingsDialog};
 use crate::theme::{self, Avatars, font, pal};
@@ -154,6 +155,7 @@ pub struct App {
     layout_watcher: LayoutWatcher,
     /// Chooses the icon of the book with this id.
     icon_picker: Picker<(String, anyhow::Result<Vec<u8>>)>,
+    pens: Pens,
 }
 
 impl App {
@@ -186,6 +188,7 @@ impl App {
             avatars: Avatars::default(),
             layout_watcher: LayoutWatcher::default(),
             icon_picker: Picker::default(),
+            pens: Pens::new(cc),
         }
     }
 
@@ -193,9 +196,24 @@ impl App {
         self.dialog = Some(Dialog::Message { title: title.to_owned(), text: text.into() });
     }
 
+    /// Remember where the open book is being left.
+    fn remember_place(&mut self) {
+        if let Some((editor, left)) = self.editor.as_ref().and_then(|e| Some((e, e.place()?))) {
+            self.library.leave(&editor.book.id, left);
+        }
+    }
+
+    fn show_editor(&mut self, mut editor: Editor) {
+        self.remember_place();
+        if let Some(left) = self.library.left(&editor.book.id) {
+            editor.return_to(left);
+        }
+        self.editor = Some(Box::new(editor));
+    }
+
     fn open_book(&mut self, id: &str) {
         match Book::load(id) {
-            Ok(book) => self.editor = Some(Box::new(Editor::new(book, None, Vec::new()))),
+            Ok(book) => self.show_editor(Editor::new(book, None, Vec::new())),
             Err(e) => self.message(t("Could not open the book"), e.to_string()),
         }
     }
@@ -322,6 +340,7 @@ impl App {
     }
 
     fn close_editor(&mut self) {
+        self.remember_place();
         // Dropping the editor saves the book and ends any session.
         self.editor = None;
         self.books = book::list_books();
@@ -378,7 +397,10 @@ impl App {
             session.broadcast(Msg::Update(book.all_updates()));
         }
         book.save()?;
-        self.editor = Some(Box::new(Editor::new(book, Some(session), chat)));
+        self.library.joined(&book.id);
+        // Where the book is found after leaving.
+        self.folder = self.library.place(&book.id).to_owned();
+        self.show_editor(Editor::new(book, Some(session), chat));
         Ok(())
     }
 
@@ -386,6 +408,7 @@ impl App {
 
     fn library_ui(&mut self, ui: &mut Ui) {
         let p = pal(ui);
+        self.library.translate();
         Panel::top("lib-title").exact_size(54.0).frame(Frame::NONE).show_separator_line(false).show(
             ui,
             |ui| {
@@ -484,10 +507,19 @@ impl App {
                 ui.add_space(10.0);
             }
             if !self.folder.is_empty() && folders.is_empty() && here.is_empty() {
-                ui.label(RichText::new(t("This folder is empty. Drag books onto it, or create one here.")).color(p.text_weak));
+                let text = if self.folder == library::SHARED {
+                    t("Books that other people share with you appear here once you join them.")
+                } else {
+                    t("This folder is empty. Drag books onto it, or create one here.")
+                };
+                ui.label(RichText::new(text).color(p.text_weak));
                 return;
             }
-            if self.books.is_empty() && folders.is_empty() {
+            // Only the folder for shared books, which is always there.
+            if self.books.is_empty() && folders.len() == 1 {
+                for folder in &folders {
+                    action = folder_card(ui, folder, &self.library, &self.books);
+                }
                 ui.centered_and_justified(|ui| {
                     ui.label(
                         RichText::new(t("No books yet. Create one with \"New book\"."))
@@ -598,12 +630,18 @@ impl App {
                 match created {
                     Ok(book) => {
                         self.library.put(&Item::Book(book.id.clone()), &self.folder);
-                        self.editor = Some(Box::new(Editor::new(book, None, Vec::new())));
+                        self.show_editor(Editor::new(book, None, Vec::new()));
                     }
                     Err(e) => self.message(t("Could not create the book"), e.to_string()),
                 }
             }
-            PromptAction::NewFolder => self.library.add(text, &self.folder),
+            PromptAction::NewFolder => {
+                self.library.add(text, &self.folder);
+                if self.folder == library::SHARED {
+                    // It takes no other folders: the new one is at the top.
+                    self.folder.clear();
+                }
+            }
             PromptAction::RenameFolder(id) => self.library.rename(id, text),
             PromptAction::RenameBook(id) => {
                 let renamed = Book::load(id).and_then(|mut book| {
@@ -1054,7 +1092,7 @@ fn example_line(ui: &mut Ui, text: &str) {
     let row = ui.horizontal(|ui| {
         ui.add_space(14.0);
         let text = RichText::new(text).italics().color(p.text_weak);
-        ui.add(egui::Label::new(text).wrap().selectable(false));
+        ui.add(egui::Label::new(text).wrap());
     });
     let rect = row.response.rect;
     ui.painter().vline(rect.left() + 5.0, rect.y_range(), Stroke::new(2.0, p.border));
@@ -1131,14 +1169,15 @@ fn share_contents(ui: &mut Ui, editor: &Editor, password: &mut String) -> Option
 /// "Move to" menu entries for a book or folder.
 fn move_menu(ui: &mut Ui, item: &Item, now: &str, library: &Library) -> Option<CardAction> {
     let mut action = None;
-    let folders = library.all();
-    if folders.is_empty() {
+    let mut targets = vec![(String::new(), t("Your books").to_owned())];
+    targets.extend(library.all());
+    targets.retain(|(id, _)| id != now && library.accepts(item, id));
+    if targets.is_empty() {
         return None;
     }
     ui.menu_button(t("Move to"), |ui| {
-        let top = (String::new(), t("Your books").to_owned());
-        for (id, name) in std::iter::once(top).chain(folders) {
-            if id != now && library.accepts(item, &id) && ui.button(name).clicked() {
+        for (id, name) in targets {
+            if ui.button(name).clicked() {
                 action = Some(CardAction::Move(item.clone(), id));
                 ui.close();
             }
@@ -1151,6 +1190,7 @@ fn folder_card(ui: &mut Ui, folder: &Folder, library: &Library, books: &[BookInf
     let p = pal(ui);
     let mut action = None;
     let item = Item::Folder(folder.id.clone());
+    let fixed = folder.id == library::SHARED;
     let (rect, response) = ui.allocate_exact_size(vec2(210.0, 120.0), Sense::click_and_drag());
     let incoming = response.dnd_hover_payload::<Item>().is_some_and(|i| library.accepts(&i, &folder.id));
     if ui.is_rect_visible(rect) {
@@ -1165,7 +1205,7 @@ fn folder_card(ui: &mut Ui, folder: &Folder, library: &Library, books: &[BookInf
         ui.painter().text(
             rect.min + vec2(16.0, 14.0),
             egui::Align2::LEFT_TOP,
-            icons::FOLDER,
+            if fixed { icons::USERS_THREE } else { icons::FOLDER },
             font(34.0),
             p.accent,
         );
@@ -1187,7 +1227,9 @@ fn folder_card(ui: &mut Ui, folder: &Folder, library: &Library, books: &[BookInf
             p.text_weak,
         );
     }
-    response.dnd_set_drag_payload(item.clone());
+    if !fixed {
+        response.dnd_set_drag_payload(item.clone());
+    }
     if let Some(dropped) = response.dnd_release_payload::<Item>() {
         action = Some(CardAction::Move((*dropped).clone(), folder.id.clone()));
     } else if response.clicked() {
@@ -1197,6 +1239,9 @@ fn folder_card(ui: &mut Ui, folder: &Folder, library: &Library, books: &[BookInf
         if ui.button(t("Open")).clicked() {
             action = Some(CardAction::OpenFolder(folder.id.clone()));
             ui.close();
+        }
+        if fixed {
+            return;
         }
         if ui.button(t("Rename…")).clicked() {
             action = Some(CardAction::RenameFolder(folder.id.clone(), folder.name.clone()));
@@ -1292,7 +1337,21 @@ fn book_card(
     action
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.remember_place();
+    }
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
+        self.pens.feed(ctx, raw_input);
+    }
+
+    fn on_exit(&mut self) {
+        self.pens.stop();
+    }
+
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // Network traffic and autosave run here rather than in `ui` so they
         // keep going while the window is hidden or minimized.
@@ -1314,7 +1373,7 @@ impl eframe::App for App {
             self.close_editor();
             self.message(
                 t("Session ended"),
-                format!("{}\n\n{}", t(&reason), t("Your copy of the book is saved in your books.")),
+                format!("{}\n\n{}", t(&reason), t("Your copy of the book is saved in the folder \"Shared books\".")),
             );
         }
     }
@@ -1339,5 +1398,6 @@ impl eframe::App for App {
         }
 
         self.show_dialog(&ctx);
+        self.pens.show_cursor(&ctx);
     }
 }

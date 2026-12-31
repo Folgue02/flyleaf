@@ -1878,7 +1878,7 @@ checksum = "98de4bbd547a563b716d8dfa9aad1cb19bfab00f4fa09a6a4ed21dbcf44ce9c4"
 
 [[package]]
 name = "flyleaf"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1894,14 +1894,20 @@ dependencies = [
  "loro",
  "postcard",
  "rand 0.10.5",
+ "raw-window-handle",
  "resvg",
  "rfd",
  "rodio",
+ "rustix 1.1.7",
  "serde",
  "serde_json",
  "sys-locale",
  "tokio",
+ "ttf-parser",
+ "wayland-client",
+ "wayland-protocols",
  "winresource",
+ "x11rb",
 ]
 
 [[package]]
