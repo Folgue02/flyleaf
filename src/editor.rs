@@ -2330,7 +2330,7 @@ fn widget_settings(ui: &mut Ui, el: &mut Element) {
             (el.x, el.y) = (r.left(), r.top());
             (el.w, el.h) = (side * el.grid.cols as f32, side * el.grid.rows as f32);
         }
-        ui.label(RichText::new(t("The paint bucket colours single cells.")).size(11.0).color(p.text_weak));
+        ui.label(RichText::new(t("Drag the paint bucket over cells to colour them.")).size(11.0).color(p.text_weak));
         return;
     }
     if el.kind.has_text() {

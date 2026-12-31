@@ -332,7 +332,7 @@ static TEXTS: &[[&str; 4]] = &[
     ["Rows", "Zeilen", "Filas", "Righe"],
     ["Cell names (A1, B2)", "Zellennamen (A1, B2)", "Nombres de celdas (A1, B2)", "Nomi delle celle (A1, B2)"],
     ["Make the cells square", "Zellen quadratisch machen", "Hacer cuadradas las celdas", "Rendi quadrate le celle"],
-    ["The paint bucket colours single cells.", "Der Farbeimer färbt einzelne Zellen.", "El bote de pintura colorea celdas sueltas.", "Il secchiello colora le singole celle."],
+    ["Drag the paint bucket over cells to colour them.", "Ziehe den Farbeimer über Zellen, um sie zu färben.", "Arrastra el bote de pintura por las celdas para colorearlas.", "Trascina il secchiello sulle celle per colorarle."],
     ["Tabs, separated by commas", "Tabs, durch Kommas getrennt", "Pestañas, separadas por comas", "Schede, separate da virgole"],
     ["Formatted note", "Formatierte Notiz", "Nota con formato", "Nota formattata"],
     ["# title, **bold**, - list, - [ ] to do", "# Titel, **fett**, - Liste, - [ ] Aufgabe", "# título, **negrita**, - lista, - [ ] tarea", "# titolo, **grassetto**, - elenco, - [ ] attività"],

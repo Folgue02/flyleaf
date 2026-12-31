@@ -58,6 +58,16 @@ impl Grid {
         Some(((at.x as u16).min(self.cols.max(1) - 1), (at.y as u16).min(self.rows.max(1) - 1)))
     }
 
+    /// The cells on the way from `a` to `b`, in order.
+    pub fn cells_between(&self, area: Rect, a: Pos2, b: Pos2) -> Vec<Cell> {
+        let step = (self.cell_size(area).min_elem() / 4.0).max(0.5);
+        let steps = ((b - a).length() / step).ceil().clamp(1.0, 4000.0) as u32;
+        let mut out: Vec<Cell> =
+            (0..=steps).filter_map(|i| self.cell_at(area, a.lerp(b, i as f32 / steps as f32))).collect();
+        out.dedup();
+        out
+    }
+
     /// The colours of the cells that are there now.
     pub fn colors(&self) -> impl Iterator<Item = (Cell, Color32)> {
         let there = |((col, row), _): &(&Cell, &Color32)| *col < self.cols && *row < self.rows;
@@ -137,6 +147,14 @@ mod tests {
         assert_eq!(g.cell_at(a, pos2(410.0, 220.0)), Some((3, 1)));
         assert_eq!(g.cell_at(a, pos2(411.0, 20.0)), None);
         assert_eq!(g.cell_rect(a, (2, 1)), Rect::from_min_size(pos2(210.0, 120.0), vec2(100.0, 100.0)));
+    }
+
+    #[test]
+    fn fast_strokes_skip_no_cell() {
+        let (g, a) = (grid(4, 2), area(400.0, 200.0));
+        let row = g.cells_between(a, pos2(-50.0, 60.0), pos2(500.0, 60.0));
+        assert_eq!(row, [(0, 0), (1, 0), (2, 0), (3, 0)]);
+        assert_eq!(g.cells_between(a, pos2(20.0, 30.0), pos2(20.0, 30.0)), [(0, 0)]);
     }
 
     #[test]

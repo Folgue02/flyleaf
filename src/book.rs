@@ -765,7 +765,16 @@ impl Book {
         self.outbox.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
     }
 
+    /// Between `true` and `false`, all that is done here is undone at once.
+    pub fn undo_together(&mut self, on: bool) {
+        self.undo.group_end();
+        if on {
+            let _ = self.undo.group_start();
+        }
+    }
+
     pub fn undo(&mut self) {
+        self.undo.group_end();
         self.doc.commit();
         if self.undo.undo().unwrap_or(false) {
             self.commit();
@@ -1370,6 +1379,29 @@ impl ElementWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn painting_is_undone_at_once() {
+        let mut book = Book::create("a").unwrap();
+        let page = book.outline()[0].pages[0].id.clone();
+        let mut el = Element::new(Kind::Grid);
+        book.put_element(&page, &el);
+        book.commit();
+        book.undo_together(true);
+        for col in 0..3 {
+            el.grid.cells.insert((col, 0), Color32::RED);
+            book.put_element(&page, &el);
+            book.commit();
+            // Longer than what is undone together anyway.
+            std::thread::sleep(std::time::Duration::from_millis(450));
+        }
+        book.undo_together(false);
+        book.undo();
+        assert_eq!(book.elements(&page).len(), 1);
+        assert!(book.elements(&page)[0].grid.cells.is_empty());
+        book.redo();
+        assert_eq!(book.elements(&page)[0].grid.cells.len(), 3);
+    }
 
     #[test]
     fn grids_are_stored() {

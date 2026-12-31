@@ -217,6 +217,20 @@ enum Drag {
     Resize { handle: usize, orig: Element, cur: Pos2 },
     Marquee { start: Pos2, cur: Pos2 },
     Erase { any: bool },
+    Paint(Paint),
+}
+
+/// The paint bucket held down. What it was put on decides what it colours on
+/// its way: the cells of that grid, or whole shapes.
+struct Paint {
+    start: Pos2,
+    last: Pos2,
+    /// The grid whose cells are painted, and the cell it began in.
+    board: Option<(String, Cell)>,
+    /// Whether it has only been over the empty page, so either may come.
+    open: bool,
+    /// What was coloured last, to not work it out again on every move.
+    done: Option<Pour>,
 }
 
 struct Editing {
@@ -846,20 +860,108 @@ impl Canvas {
         works
     }
 
-    /// Empty the paint bucket at a point.
-    fn pour(&mut self, book: &mut Book, page: &str, at: Pos2) {
-        let Some(pour) = self.plan_pour(at) else { return };
+    /// Start colouring with the paint bucket held down.
+    fn begin_paint(&mut self, book: &mut Book, page: &str, start: Pos2) -> Drag {
+        let target = self.fill_target(start);
+        let open = target.is_none();
+        let board = target.and_then(|el| self.board_at(el, start));
+        book.undo_together(true);
+        let done = self.pour(book, page, start);
+        Drag::Paint(Paint { start, last: start, board, open, done })
+    }
+
+    fn board_at(&self, el: &Element, p: Pos2) -> Option<(String, Cell)> {
+        let cell = el.grid.cell_at(el.rect(), p).filter(|_| el.kind == Kind::Grid)?;
+        Some((el.id.clone(), cell))
+    }
+
+    /// Colour what lies between where the held paint bucket was and `to`.
+    fn paint_along(&mut self, book: &mut Book, page: &str, paint: &mut Paint, to: Pos2) {
+        let from = std::mem::replace(&mut paint.last, to);
+        if from == to {
+            return;
+        }
+        if paint.board.is_some() {
+            self.paint_cells(book, page, paint, from, to);
+            return;
+        }
+        let steps = ((to - from).length() * self.zoom / 6.0).ceil().clamp(1.0, 200.0) as u32;
+        // Finding the area around a point takes a moment.
+        let mut tries = 4;
+        for i in 1..=steps {
+            let p = from.lerp(to, i as f32 / steps as f32);
+            let Some(el) = self.fill_target(p) else { continue };
+            if el.kind == Kind::Grid {
+                if paint.open {
+                    paint.open = false;
+                    paint.board = self.board_at(el, p);
+                    self.pour(book, page, p);
+                    self.paint_cells(book, page, paint, p, to);
+                    return;
+                }
+                continue;
+            }
+            // Slipping off a small shape does not colour what is behind it.
+            let behind = inside(el, paint.start);
+            let known = paint.done.as_ref().is_some_and(|done| match &done.area {
+                Some(area) => area.contains(p),
+                None => done.whole.as_ref() == Some(&el.id),
+            });
+            if behind || known {
+                continue;
+            }
+            paint.open = false;
+            paint.done = self.pour(book, page, p);
+            tries -= 1;
+            if tries == 0 {
+                return;
+            }
+        }
+    }
+
+    fn paint_cells(&mut self, book: &mut Book, page: &str, paint: &Paint, from: Pos2, to: Pos2) {
+        let Some((id, first)) = &paint.board else { return };
+        let Some(mut el) = self.find(id).cloned() else { return };
+        let mut changed = false;
+        for cell in el.grid.cells_between(el.rect(), from, to) {
+            // The first one was a click: maybe only a part of it is coloured.
+            if cell != *first {
+                changed |= self.color_cell(&mut el, cell);
+            }
+        }
+        if changed {
+            book.put_element(page, &el);
+            self.commit(book, page);
+        }
+    }
+
+    /// Put what the paint bucket holds in a cell. Whether that changes it.
+    fn color_cell(&self, el: &mut Element, cell: Cell) -> bool {
+        let fill = self.fill.map(|c| fill_ink(c, self.see_through));
+        let old = match fill {
+            Some(fill) => el.grid.cells.insert(cell, fill),
+            None => el.grid.cells.remove(&cell),
+        };
+        old != fill
+    }
+
+    /// Empty the paint bucket at a point. Returns what it did.
+    fn pour(&mut self, book: &mut Book, page: &str, at: Pos2) -> Option<Pour> {
+        let pour = self.plan_pour(at)?;
+        self.carry_out(book, page, at, &pour);
+        Some(pour)
+    }
+
+    fn carry_out(&mut self, book: &mut Book, page: &str, at: Pos2, pour: &Pour) {
         if let Some(mut el) = pour.whole.as_ref().and_then(|id| self.find(id)).cloned() {
             let see_through = self.see_through && !el.kind.is_paper();
             let fill = self.fill.map(|c| fill_ink(c, see_through));
             if el.kind == Kind::Grid {
                 let Some(cell) = el.grid.cell_at(el.rect(), at) else { return };
-                match fill {
-                    Some(fill) => el.grid.cells.insert(cell, fill),
-                    None => el.grid.cells.remove(&cell),
-                };
-                book.put_element(page, &el);
-                self.commit(book, page);
+                if self.color_cell(&mut el, cell) {
+                    book.put_element(page, &el);
+                    self.commit(book, page);
+                }
                 return;
             }
             if el.fill == fill {
@@ -875,7 +977,7 @@ impl Canvas {
             self.commit(book, page);
             return;
         }
-        let (Some(color), Some(area)) = (self.fill, pour.area.filter(|area| area.enclosed)) else { return };
+        let (Some(color), Some(area)) = (self.fill, pour.area.as_ref().filter(|area| area.enclosed)) else { return };
         let outline = area.outline();
         if outline.len() < 3 {
             return;
@@ -1900,6 +2002,7 @@ impl Canvas {
             Drag::Marquee { start, cur } => {
                 self.selection = self.caught(start, cur, shift);
             }
+            Drag::Paint(_) => book.undo_together(false),
             Drag::Erase { any } => {
                 if any {
                     self.commit(book, page);
@@ -1996,6 +2099,7 @@ impl Canvas {
             self.selection.clear();
             self.editing = None;
             self.drag = Drag::None;
+            book.undo_together(false);
         }
         if self.cache_page != page || self.cache_rev != book.rev {
             self.sync(book, page);
@@ -2063,15 +2167,12 @@ impl Canvas {
             if resp.drag_started_by(PointerButton::Primary) {
                 let origin = ctx.input(|i| i.pointer.press_origin());
                 if let Some(start) = origin.map(|s| view.w(s)).or(pointer_w) {
-                    // A hand that moves while clicking still means a click.
-                    if self.tool == Tool::Fill {
-                        self.pour(book, page, start);
-                    }
                     self.drag = match self.tool {
                         Tool::Select => self.begin_select_drag(start, tol, shift),
                         Tool::Pen => Drag::Draw(vec![start]),
                         Tool::Eraser => Drag::Erase { any: false },
-                        Tool::Text | Tool::Pan | Tool::Fill => Drag::None,
+                        Tool::Fill => self.begin_paint(book, page, start),
+                        Tool::Text | Tool::Pan => Drag::None,
                         _ => Drag::Shape { start, cur: start },
                     };
                 }
@@ -2127,8 +2228,15 @@ impl Canvas {
                                 erase = Some(id);
                             }
                         }
-                        Drag::None => {}
+                        Drag::None | Drag::Paint(_) => {}
                     }
+                    self.drag = match std::mem::replace(&mut self.drag, Drag::None) {
+                        Drag::Paint(mut paint) => {
+                            self.paint_along(book, page, &mut paint, pw);
+                            Drag::Paint(paint)
+                        }
+                        other => other,
+                    };
                     // Holding Ctrl leaves things exactly where they are put.
                     let snap = !ctx.input(|i| i.modifiers.command);
                     self.line_up(snap, Rect::from_min_max(view.w(rect.min), view.w(rect.max)));
@@ -2168,7 +2276,9 @@ impl Canvas {
                                 self.commit(book, page);
                             }
                         }
-                        Tool::Fill => self.pour(book, page, at),
+                        Tool::Fill => {
+                            self.pour(book, page, at);
+                        }
                         Tool::Pan => {}
                         tool => {
                             if let Some(kind) = tool.kind() {
@@ -2577,7 +2687,7 @@ impl Canvas {
             Drag::Move { .. } => return CursorIcon::Move,
             Drag::Marquee { .. } | Drag::Shape { .. } | Drag::Draw(_) => return CursorIcon::Crosshair,
             Drag::Erase { .. } => return CursorIcon::NotAllowed,
-            Drag::None => {}
+            Drag::None | Drag::Paint(_) => {}
         }
         let over = hover.and_then(|at| self.hit_test(at, tol));
         match self.tool {
