@@ -75,3 +75,64 @@ impl Clip {
         elements
     }
 }
+
+/// Web browsers put a bit of HTML next to a picture that is copied. On
+/// Wayland the window library takes that for text and never gets to the
+/// picture, so pasting it is put right here.
+#[cfg(target_os = "linux")]
+pub fn prefer_pictures(input: &mut egui::RawInput) {
+    for event in &mut input.events {
+        if matches!(event, egui::Event::Paste(_))
+            && let Some(picture) = picture_beside_markup()
+        {
+            *event = egui::Event::PasteImage(std::sync::Arc::new(picture));
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn prefer_pictures(_input: &mut egui::RawInput) {}
+
+/// The picture on Wayland's clipboard, unless there is real text as well.
+#[cfg(target_os = "linux")]
+fn picture_beside_markup() -> Option<egui::ColorImage> {
+    use std::io::Read;
+    use wl_clipboard_rs::paste::{ClipboardType, MimeType, Seat, get_contents, get_mime_types};
+
+    // Fails on X11, where only real text counts as text anyway.
+    let offered = get_mime_types(ClipboardType::Regular, Seat::Unspecified).ok()?;
+    let kind = picture_kind(|kind| offered.contains(kind))?;
+    let (mut pipe, _) = get_contents(ClipboardType::Regular, Seat::Unspecified, MimeType::Specific(kind)).ok()?;
+    let mut bytes = Vec::new();
+    pipe.read_to_end(&mut bytes).ok()?;
+    let picture = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let size = [picture.width() as usize, picture.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, picture.as_raw()))
+}
+
+/// Which kind of picture to ask for, or none if the clipboard holds text or
+/// files.
+#[cfg(target_os = "linux")]
+fn picture_kind(offers: impl Fn(&str) -> bool) -> Option<&'static str> {
+    let text = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT", "text/uri-list"];
+    if text.into_iter().any(&offers) {
+        return None;
+    }
+    ["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"].into_iter().find(|kind| offers(kind))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pictures_win_over_markup_but_not_over_text() {
+        let kind = |offered: &[&str]| picture_kind(|kind| offered.contains(&kind));
+        assert_eq!(kind(&["text/html", "text/_moz_htmlinfo", "image/bmp", "image/png"]), Some("image/png"));
+        assert_eq!(kind(&["text/html", "image/jpeg"]), Some("image/jpeg"));
+        assert_eq!(kind(&["text/html", "text/plain", "image/png"]), None);
+        assert_eq!(kind(&["text/uri-list", "image/png"]), None);
+        assert_eq!(kind(&["text/html"]), None);
+    }
+}

@@ -1346,6 +1346,7 @@ impl Drop for App {
 impl eframe::App for App {
     fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
         self.pens.feed(ctx, raw_input);
+        crate::clip::prefer_pictures(raw_input);
     }
 
     fn on_exit(&mut self) {
