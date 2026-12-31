@@ -38,6 +38,9 @@ rustix = { version = "1", features = ["event"] }
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 x11rb = { version = "0.13", features = ["xinput"] }
+# Pictures copied in a web browser. It is what the window library's clipboard
+# is built on too.
+wl-clipboard-rs = "0.9"
 
 [profile.dev.package."*"]
 opt-level = 2

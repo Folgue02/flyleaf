@@ -1907,6 +1907,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "winresource",
+ "wl-clipboard-rs",
  "x11rb",
 ]
 
