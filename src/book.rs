@@ -55,7 +55,6 @@ pub enum Kind {
     Text,
     /// A note with formatting, written as Markdown.
     Doc,
-    Note,
     Image,
     UiWindow,
     UiButton,
@@ -81,7 +80,6 @@ impl Kind {
             Kind::Arrow => "arrow",
             Kind::Text => "text",
             Kind::Doc => "doc",
-            Kind::Note => "note",
             Kind::Image => "image",
             Kind::UiWindow => "ui-window",
             Kind::UiButton => "ui-button",
@@ -106,8 +104,8 @@ impl Kind {
             "line" => Kind::Line,
             "arrow" => Kind::Arrow,
             "text" => Kind::Text,
-            "doc" => Kind::Doc,
-            "note" => Kind::Note,
+            // Sticky notes, from before 0.5: see `from_sticky_note`.
+            "doc" | "note" => Kind::Doc,
             "image" => Kind::Image,
             "ui-window" => Kind::UiWindow,
             "ui-button" => Kind::UiButton,
@@ -144,7 +142,6 @@ impl Kind {
             Kind::Rect
                 | Kind::Ellipse
                 | Kind::Diamond
-                | Kind::Note
                 | Kind::Doc
                 | Kind::UiWindow
                 | Kind::UiPanel
@@ -154,7 +151,7 @@ impl Kind {
 
     /// Paper to write on: always solid, and filled as a whole.
     pub fn is_paper(self) -> bool {
-        matches!(self, Kind::Note | Kind::Doc)
+        self == Kind::Doc
     }
 
     pub fn is_widget(self) -> bool {
@@ -192,7 +189,6 @@ impl Kind {
             Kind::Arrow => "Arrow",
             Kind::Text => "Text",
             Kind::Doc => "Formatted note",
-            Kind::Note => "Sticky note",
             Kind::Image => "Picture",
             Kind::UiWindow => "Window",
             Kind::UiButton => "Button",
@@ -365,6 +361,14 @@ fn child_or_new(map: &LoroMap, key: &str) -> Option<LoroMap> {
     child_map(map, key).or_else(|| map.insert_container(key, LoroMap::new()).ok())
 }
 
+/// Sticky notes became formatted notes. They keep the colours they showed:
+/// yellow paper unless they were filled, and an ink that suited it.
+fn from_sticky_note(el: &mut Element) {
+    let paper = el.fill.unwrap_or(Color32::from_rgb(0xFF, 0xF2, 0xA8));
+    el.fill = Some(paper);
+    el.stroke = crate::canvas::note_ink(paper);
+}
+
 /// Write only when the value actually changes, so no-op edits create no
 /// history and no network traffic.
 fn set(map: &LoroMap, key: &str, value: impl Into<LoroValue>) {
@@ -378,9 +382,10 @@ fn set(map: &LoroMap, key: &str, value: impl Into<LoroValue>) {
 }
 
 fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
-    let kind = Kind::parse(&str_of(v, "kind"))?;
+    let name = str_of(v, "kind");
+    let kind = Kind::parse(&name)?;
     let fill = i64_of(v, "fill").filter(|f| *f >= 0).map(unpack_color);
-    Some(Element {
+    let mut el = Element {
         id: id.to_owned(),
         kind,
         x: f64_of(v, "x") as f32,
@@ -402,7 +407,11 @@ fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
             None => kind.default_value(),
         },
         disabled: matches!(field(v, "disabled"), Some(LoroValue::Bool(true))),
-    })
+    };
+    if name == "note" {
+        from_sticky_note(&mut el);
+    }
+    Some(el)
 }
 
 // ------------------------------------------------------------------ outline
@@ -1256,7 +1265,7 @@ impl From<&Element> for ElementWire {
 impl ElementWire {
     pub fn to_element(&self) -> Option<Element> {
         let color = |c: [u8; 4]| Color32::from_rgba_unmultiplied(c[0], c[1], c[2], c[3]);
-        Some(Element {
+        let mut el = Element {
             id: self.id.clone(),
             kind: Kind::parse(&self.kind)?,
             x: self.rect[0],
@@ -1274,6 +1283,30 @@ impl ElementWire {
             parent: self.parent.clone(),
             value: self.value,
             disabled: self.disabled,
-        })
+        };
+        if self.kind == "note" {
+            from_sticky_note(&mut el);
+        }
+        Some(el)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sticky_notes_become_formatted_notes() {
+        let old = |fill: Option<Color32>| {
+            let mut wire = ElementWire::from(&Element { fill, text: "a".to_owned(), ..Element::new(Kind::Doc) });
+            wire.kind = "note".to_owned();
+            wire.to_element().unwrap()
+        };
+        let plain = old(None);
+        assert_eq!((plain.kind, plain.text.as_str()), (Kind::Doc, "a"));
+        assert_eq!(plain.fill, Some(Color32::from_rgb(0xFF, 0xF2, 0xA8)));
+        assert_eq!(plain.stroke, Color32::from_rgb(0x2B, 0x2B, 0x2B));
+        let dark = Color32::from_rgb(0x20, 0x30, 0x60);
+        assert_eq!((old(Some(dark)).fill, old(Some(dark)).stroke), (Some(dark), Color32::from_rgb(0xF5, 0xF5, 0xF5)));
     }
 }

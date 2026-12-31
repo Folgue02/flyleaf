@@ -772,13 +772,11 @@ pub fn list_row(ui: &mut Ui, text: &str, selected: bool, indent: f32, bold: bool
         }
         let size = if bold { 13.0 } else { 12.5 };
         let clip = ui.painter().with_clip_rect(rect.shrink2(vec2(4.0, 0.0)));
-        clip.text(
-            Pos2::new(rect.left() + 8.0 + indent, rect.center().y),
-            Align2::LEFT_CENTER,
-            text,
-            font(size),
-            p.text,
-        );
+        // The typeface has no bold: it is painted twice, a bit apart.
+        for shift in if bold { &[0.0, 0.6][..] } else { &[0.0] } {
+            let at = Pos2::new(rect.left() + 8.0 + indent + shift, rect.center().y);
+            clip.text(at, Align2::LEFT_CENTER, text, font(size), p.text);
+        }
     }
     response
 }

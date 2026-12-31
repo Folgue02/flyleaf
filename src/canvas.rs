@@ -34,7 +34,6 @@ pub enum Tool {
     Text,
     /// A note with formatting.
     Doc,
-    Note,
     UiWindow,
     UiButton,
     UiInput,
@@ -50,7 +49,7 @@ pub enum Tool {
 
 impl Tool {
     pub const BASIC: [Tool; 5] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser, Tool::Fill];
-    pub const SHAPES: [Tool; 8] = [
+    pub const SHAPES: [Tool; 7] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Diamond,
@@ -58,7 +57,6 @@ impl Tool {
         Tool::Arrow,
         Tool::Text,
         Tool::Doc,
-        Tool::Note,
     ];
     /// Interface widgets, offered from the Widgets menu.
     pub const WIDGETS: [Tool; 11] = [
@@ -77,7 +75,7 @@ impl Tool {
 
     /// The tools that sit directly on the toolbar, in the order they get their
     /// default keys.
-    pub const ALL: [Tool; 13] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Select,
         Tool::Pan,
         Tool::Pen,
@@ -88,9 +86,8 @@ impl Tool {
         Tool::Line,
         Tool::Arrow,
         Tool::Text,
-        Tool::Note,
-        Tool::Fill,
         Tool::Doc,
+        Tool::Fill,
     ];
 
     pub fn name(self) -> &'static str {
@@ -107,7 +104,6 @@ impl Tool {
             Tool::Arrow => t("Arrow"),
             Tool::Text => t("Text"),
             Tool::Doc => t("Formatted note"),
-            Tool::Note => t("Sticky note"),
             Tool::UiWindow => t("Window"),
             Tool::UiButton => t("Button"),
             Tool::UiInput => t("Text field"),
@@ -144,7 +140,6 @@ impl Tool {
             Tool::Arrow => icons::ARROW_UP_RIGHT,
             Tool::Text => icons::TEXT_T,
             Tool::Doc => icons::ARTICLE,
-            Tool::Note => icons::NOTE_BLANK,
             Tool::UiWindow => icons::APP_WINDOW,
             Tool::UiButton => icons::CURSOR_CLICK,
             Tool::UiInput => icons::TEXTBOX,
@@ -167,7 +162,6 @@ impl Tool {
             Tool::Line => Kind::Line,
             Tool::Arrow => Kind::Arrow,
             Tool::Doc => Kind::Doc,
-            Tool::Note => Kind::Note,
             Tool::UiWindow => Kind::UiWindow,
             Tool::UiButton => Kind::UiButton,
             Tool::UiInput => Kind::UiInput,
@@ -271,10 +265,20 @@ pub fn fill_ink(c: Color32, see_through: bool) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, if see_through { SEE_THROUGH } else { 255 })
 }
 
+/// How light a colour looks, from 0 to 255.
+fn lightness(c: Color32) -> u32 {
+    (c.r() as u32 * 299 + c.g() as u32 * 587 + c.b() as u32 * 114) / 1000
+}
+
+/// The ink of a filled note: the chosen one, unless it cannot be told from
+/// the paper.
+pub fn doc_ink(ink: Color32, paper: Color32) -> Color32 {
+    if lightness(ink).abs_diff(lightness(paper)) < 75 { note_ink(paper) } else { ink }
+}
+
 /// Ink that can be read on a note of this colour.
 pub fn note_ink(paper: Color32) -> Color32 {
-    let light = paper.r() as u32 * 299 + paper.g() as u32 * 587 + paper.b() as u32 * 114;
-    if light < 115_000 { Color32::from_rgb(0xF5, 0xF5, 0xF5) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) }
+    if lightness(paper) < 115 { Color32::from_rgb(0xF5, 0xF5, 0xF5) } else { Color32::from_rgb(0x2B, 0x2B, 0x2B) }
 }
 
 /// What a click with the paint bucket does.
@@ -682,7 +686,6 @@ fn resized(orig: &Element, handle: usize, cur: Pos2) -> Element {
 
 fn default_size(kind: Kind) -> Vec2 {
     match kind {
-        Kind::Note => vec2(160.0, 160.0),
         Kind::UiWindow => vec2(320.0, 220.0),
         Kind::UiButton => vec2(96.0, 30.0),
         Kind::UiInput => vec2(180.0, 28.0),
@@ -1198,10 +1201,6 @@ impl Canvas {
         el.width = self.width;
         el.font = self.font;
         el.z = self.top_z();
-        el.fill = match kind {
-            Kind::Note => Some(Color32::from_rgb(0xFF, 0xF2, 0xA8)),
-            _ => None,
-        };
         el.text = default_text(kind).to_owned();
         el
     }
@@ -2117,9 +2116,6 @@ impl Canvas {
                             let min = vec2(60.0, size * 1.3);
                             (Rect::from_min_size(r.min, r.size().max(min)), Align2::LEFT_TOP, adapt(el.stroke, p.dark))
                         }
-                        Kind::Note => {
-                            (r.shrink(8.0 * view.zoom), Align2::LEFT_TOP, Color32::from_rgb(0x2B, 0x2B, 0x2B))
-                        }
                         Kind::Doc => (r.shrink(DOC_PAD * view.zoom), Align2::LEFT_TOP, doc_inks(el, p).text),
                         Kind::UiWindow => {
                             let bar = Rect::from_min_size(r.min, vec2(r.width(), 24.0 * view.zoom));
@@ -2147,8 +2143,10 @@ impl Canvas {
                     } else {
                         size
                     };
+                    let id = Id::unique(("flyleaf-text", &edit.id));
+                    let styled = el.kind == Kind::Doc && markdown_keys(ui.ctx(), id, &mut edit.buf);
                     let editor = TextEdit::multiline(&mut edit.buf)
-                        .id(Id::unique(("flyleaf-text", &edit.id)))
+                        .id(id)
                         .frame(egui::Frame::NONE)
                         .font(page_font(size))
                         .text_color(color)
@@ -2156,6 +2154,8 @@ impl Canvas {
                         .desired_rows(1)
                         .desired_width(area.width());
                     let editor = if el.kind == Kind::Doc {
+                        // Tab writes, instead of moving on.
+                        let editor = editor.lock_focus(true);
                         let hint = t("# title, **bold**, - list, - [ ] to do");
                         editor.hint_text(RichText::new(hint).font(page_font(size)))
                     } else {
@@ -2170,7 +2170,7 @@ impl Canvas {
                     } else if te.lost_focus() {
                         done = true;
                     }
-                    if te.changed() {
+                    if te.changed() || styled {
                         book.set_text(page, &edit.id, &edit.buf);
                         book.commit();
                     }
@@ -2396,17 +2396,56 @@ fn paint_label(painter: &Painter, area: Rect, text: &str, size: f32, color: Colo
     painter.with_clip_rect(area.expand(2.0).intersect(painter.clip_rect())).galley(pos, galley, color);
 }
 
+/// The keys for writing in a formatted note: Tab, Shift+Tab, and Ctrl+B and
+/// Ctrl+I. Returns whether they changed the text.
+fn markdown_keys(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
+    use egui::text::{CCursor, CCursorRange};
+    if !ctx.memory(|m| m.has_focus(id)) {
+        return false;
+    }
+    let pressed = ctx.input_mut(|i| {
+        let mut pressed = Vec::new();
+        for (modifiers, key, edit) in [
+            (egui::Modifiers::SHIFT, Key::Tab, markdown::Edit::Outdent),
+            (egui::Modifiers::NONE, Key::Tab, markdown::Edit::Indent),
+            (egui::Modifiers::COMMAND, Key::B, markdown::Edit::Bold),
+            (egui::Modifiers::COMMAND, Key::I, markdown::Edit::Italic),
+        ] {
+            for _ in 0..i.count_and_consume_key(modifiers, key) {
+                pressed.push(edit);
+            }
+        }
+        pressed
+    });
+    if pressed.is_empty() {
+        return false;
+    }
+    let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
+    let end = text.chars().count();
+    let picked = state.cursor.char_range().map_or(end..end, |range| {
+        let range = range.as_sorted_char_range();
+        usize::from(range.start)..usize::from(range.end)
+    });
+    let before = text.clone();
+    let picked = pressed.into_iter().fold(picked, |picked, edit| markdown::edit(text, picked, edit));
+    let range = CCursorRange::two(CCursor::new(picked.start), CCursor::new(picked.end));
+    state.cursor.set_char_range(Some(range));
+    state.store(ctx, id);
+    *text != before
+}
+
 /// Room between the edge of a formatted note and its text.
 pub const DOC_PAD: f32 = 12.0;
 
 /// A formatted note is only a shade away from the page, unless it was filled.
 fn doc_paper(el: &Element, p: &Palette) -> Color32 {
-    el.fill.unwrap_or_else(|| p.canvas.lerp_to_gamma(p.text, if p.dark { 0.06 } else { 0.04 }))
+    // Like every other fill, it follows the theme.
+    el.fill.map(|c| adapt(c, p.dark)).unwrap_or_else(|| p.canvas.lerp_to_gamma(p.text, if p.dark { 0.06 } else { 0.04 }))
 }
 
 fn doc_inks(el: &Element, p: &Palette) -> markdown::Inks {
-    let text = el.fill.map_or_else(|| adapt(el.stroke, p.dark), note_ink);
     let paper = doc_paper(el, p);
+    let text = doc_ink(adapt(el.stroke, p.dark), paper);
     markdown::Inks {
         text,
         weak: paper.lerp_to_gamma(text, 0.6),
@@ -2493,19 +2532,6 @@ fn paint_element(
             if !text.is_empty() && size >= 3.0 {
                 let galley = painter.layout(text.to_owned(), page_font(size), ink, r.width().max(10.0));
                 painter.galley(r.min, galley, ink);
-            }
-        }
-        Kind::Note => {
-            let paper = el.fill.unwrap_or(Color32::from_rgb(0xFF, 0xF2, 0xA8));
-            let round = 8.0 * zoom;
-            painter.rect_filled(r.translate(vec2(2.0, 3.0) * zoom), round, Color32::from_black_alpha(40));
-            painter.rect_filled(r, round, paper);
-            let pad = r.shrink(8.0 * zoom);
-            if !text.is_empty() && size >= 3.0 {
-                let text_ink = note_ink(paper);
-                let galley =
-                    painter.layout(text.to_owned(), page_font(size), text_ink, pad.width().max(10.0));
-                painter.with_clip_rect(r.intersect(painter.clip_rect())).galley(pad.min, galley, text_ink);
             }
         }
         Kind::Doc => {

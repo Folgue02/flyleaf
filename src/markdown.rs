@@ -237,6 +237,81 @@ pub fn toggle(text: &str, line: usize) -> String {
     lines.join("\n")
 }
 
+/// A change made with the keyboard while writing.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Edit {
+    Indent,
+    Outdent,
+    Bold,
+    Italic,
+}
+
+/// Change what is selected in `text`, counted in characters, and return what
+/// is selected afterwards.
+pub fn edit(text: &mut String, picked: Range<usize>, edit: Edit) -> Range<usize> {
+    let mut chars: Vec<char> = text.chars().collect();
+    let Range { mut start, mut end } = picked.start.min(chars.len())..picked.end.min(chars.len());
+    match edit {
+        Edit::Indent if !chars[start..end].contains(&'\n') => {
+            chars.splice(start..end, [' ', ' ']);
+            start += 2;
+            end = start;
+        }
+        Edit::Indent | Edit::Outdent => {
+            // Every line that is touched, from the last one, so that what is
+            // before stays where it is.
+            let first = chars[..start].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+            let last = if end > start && chars[end - 1] == '\n' { end - 1 } else { end };
+            let starts = (first..last).filter(|i| chars[*i] == '\n').map(|i| i + 1);
+            for at in std::iter::once(first).chain(starts).collect::<Vec<_>>().into_iter().rev() {
+                if edit == Edit::Indent {
+                    chars.splice(at..at, [' ', ' ']);
+                    start += if at < start { 2 } else { 0 };
+                    end += 2;
+                } else {
+                    let spaces = chars[at..].iter().take(2).take_while(|c| **c == ' ').count();
+                    let gone = if chars.get(at) == Some(&'\t') { 1 } else { spaces };
+                    chars.drain(at..at + gone);
+                    start = if at < start { start.saturating_sub(gone).max(at) } else { start };
+                    end = end.saturating_sub(gone).max(start);
+                }
+            }
+        }
+        Edit::Bold | Edit::Italic => {
+            // Signs only count right next to a letter.
+            while start < end && chars[start].is_whitespace() {
+                start += 1;
+            }
+            while end > start && chars[end - 1].is_whitespace() {
+                end -= 1;
+            }
+            let size = if edit == Edit::Bold { 2 } else { 1 };
+            // One star is italic, two are bold and three are both.
+            let has = |stars: usize| if size == 2 { stars >= 2 } else { stars % 2 == 1 };
+            let stars = |part: &mut dyn Iterator<Item = &char>| part.take_while(|c| **c == '*').count();
+            let around = stars(&mut chars[..start].iter().rev()).min(stars(&mut chars[end..].iter()));
+            let within = stars(&mut chars[start..end].iter()).min(stars(&mut chars[start..end].iter().rev()));
+            if has(around) {
+                chars.drain(end..end + size);
+                chars.drain(start - size..start);
+                start -= size;
+                end -= size;
+            } else if has(within) && end - start > 2 * within {
+                chars.drain(end - size..end);
+                chars.drain(start..start + size);
+                end -= 2 * size;
+            } else {
+                chars.splice(end..end, vec!['*'; size]);
+                chars.splice(start..start, vec!['*'; size]);
+                start += size;
+                end += size;
+            }
+        }
+    }
+    *text = chars.into_iter().collect();
+    start..end
+}
+
 /// How much larger a heading is than the text.
 pub fn scale(kind: &Kind) -> f32 {
     match kind {
@@ -520,6 +595,52 @@ mod tests {
             (Kind::Paragraph, 0),
         ]);
         assert_eq!(parse("```\na\n```\n- [ ] b")[1].source, 3);
+    }
+
+    /// `[` and `]` are where the selection starts and ends.
+    fn keyed(text: &str, change: Edit) -> String {
+        let at = |sign| text.chars().filter(|c| *c == sign || sign == '[' || *c != '[').position(|c| c == sign).unwrap();
+        let (start, end) = (at('['), at(']'));
+        let mut text = text.replace(['[', ']'], "");
+        let picked = edit(&mut text, start..end, change);
+        let mut chars: Vec<char> = text.chars().collect();
+        chars.insert(picked.end, ']');
+        chars.insert(picked.start, '[');
+        chars.into_iter().collect()
+    }
+
+    #[test]
+    fn styling_keys() {
+        for (text, key, after) in [
+            ("a [ñu] c", Edit::Bold, "a **[ñu]** c"),
+            ("a **[ñu]** c", Edit::Bold, "a [ñu] c"),
+            ("a [**b**] c", Edit::Bold, "a [b] c"),
+            ("a [b ]c", Edit::Italic, "a *[b]* c"),
+            ("a **[b]** c", Edit::Italic, "a ***[b]*** c"),
+            ("a ***[b]*** c", Edit::Italic, "a **[b]** c"),
+            ("a ***[b]*** c", Edit::Bold, "a *[b]* c"),
+            ("a *[b]* c", Edit::Bold, "a ***[b]*** c"),
+            ("a []", Edit::Bold, "a **[]**"),
+            ("a **[]**", Edit::Bold, "a []"),
+        ] {
+            assert_eq!(keyed(text, key), after, "{text}");
+        }
+    }
+
+    #[test]
+    fn indenting_keys() {
+        for (text, key, after) in [
+            ("- a[]", Edit::Indent, "- a  []"),
+            ("x[yz]", Edit::Indent, "x  []"),
+            ("- [a\n- b]\n- c", Edit::Indent, "  - [a\n  - b]\n- c"),
+            ("  - a[]", Edit::Outdent, "- a[]"),
+            ("[]  a", Edit::Outdent, "[]a"),
+            ("  - [a\n  - b]\n  - c", Edit::Outdent, "- [a\n- b]\n  - c"),
+            ("a[]", Edit::Outdent, "a[]"),
+            ("[]", Edit::Indent, "  []"),
+        ] {
+            assert_eq!(keyed(text, key), after, "{text}");
+        }
     }
 
     #[test]

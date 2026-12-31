@@ -301,16 +301,10 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             let area = Rect::from_min_size(r.min, vec2(w.max(60.0), h));
             text_block(out, area, text, el.font, &ink, Across::Left, Down::Top);
         }
-        Kind::Note => {
-            let paper = el.fill.map(hex).unwrap_or_else(|| "#FFF2A8".to_owned());
-            let _ = writeln!(out, r##"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{paper}" stroke="#D9C96A" stroke-width="1"/>"##);
-            let text_ink = hex(el.fill.map_or(Color32::from_rgb(0x2B, 0x2B, 0x2B), crate::canvas::note_ink));
-            text_block(out, r.shrink(8.0), text, el.font, &text_ink, Across::Left, Down::Top);
-        }
         Kind::Doc => {
             let paper = el.fill.map(hex).unwrap_or_else(|| "#F6F6F6".to_owned());
             let _ = writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="8" fill="{paper}"/>"#);
-            let text_ink = el.fill.map_or(ink, |fill| hex(crate::canvas::note_ink(fill)));
+            let text_ink = el.fill.map_or(ink, |fill| hex(crate::canvas::doc_ink(el.stroke, fill)));
             formatted(out, r.shrink(crate::canvas::DOC_PAD), text, el.font, &text_ink);
         }
         Kind::Image => {

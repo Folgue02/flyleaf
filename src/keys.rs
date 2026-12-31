@@ -35,7 +35,7 @@ impl Action {
             Action::Delete | Action::Tool(Tool::Select | Tool::Pan) => Group::Moving,
             Action::Tool(Tool::Pen | Tool::Eraser | Tool::Fill) => Group::Drawing,
             Action::Tool(Tool::Rect | Tool::Ellipse | Tool::Diamond | Tool::Line | Tool::Arrow) => Group::Shapes,
-            Action::Tool(Tool::Text | Tool::Doc | Tool::Note) => Group::Writing,
+            Action::Tool(Tool::Text | Tool::Doc) => Group::Writing,
             Action::Tool(_) => Group::Widgets,
         }
     }
@@ -96,9 +96,9 @@ impl Group {
 pub struct Keymap(BTreeMap<String, String>);
 
 impl Default for Keymap {
-    /// The toolbar, in order: 1-5, then the five keys below, then A, S and D.
+    /// The toolbar, in order: 1-5, then the five keys below, then A and S.
     fn default() -> Self {
-        const KEYS: [Key; 13] = [
+        const KEYS: [Key; 12] = [
             Key::Num1,
             Key::Num2,
             Key::Num3,
@@ -111,7 +111,6 @@ impl Default for Keymap {
             Key::T,
             Key::A,
             Key::S,
-            Key::D,
         ];
         let mut map = Keymap(BTreeMap::new());
         for (tool, key) in Tool::ALL.into_iter().zip(KEYS) {
@@ -150,6 +149,14 @@ impl Keymap {
             if self.key_of(action).is_none() && self.action_at(key).is_none() {
                 self.bind(action, key);
             }
+        }
+    }
+
+    /// Hand the key of an action that no longer exists to the one that took
+    /// its place.
+    pub fn inherit(&mut self, gone: &str, action: Action) {
+        if let Some(key) = self.0.remove(gone) {
+            self.0.insert(action.id(), key);
         }
     }
 
