@@ -29,6 +29,7 @@ use loro::{
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{t, tf};
+use crate::grid::{Cell, Grid, MOST_CELLS};
 use crate::settings::books_dir;
 
 pub fn now_ms() -> i64 {
@@ -55,6 +56,8 @@ pub enum Kind {
     Text,
     /// A note with formatting, written as Markdown.
     Doc,
+    /// Cells to put things in, such as a game board.
+    Grid,
     Image,
     UiWindow,
     UiButton,
@@ -80,6 +83,7 @@ impl Kind {
             Kind::Arrow => "arrow",
             Kind::Text => "text",
             Kind::Doc => "doc",
+            Kind::Grid => "grid",
             Kind::Image => "image",
             Kind::UiWindow => "ui-window",
             Kind::UiButton => "ui-button",
@@ -106,6 +110,7 @@ impl Kind {
             "text" => Kind::Text,
             // Sticky notes, from before 0.5: see `from_sticky_note`.
             "doc" | "note" => Kind::Doc,
+            "grid" => Kind::Grid,
             "image" => Kind::Image,
             "ui-window" => Kind::UiWindow,
             "ui-button" => Kind::UiButton,
@@ -131,7 +136,7 @@ impl Kind {
     pub fn has_text(self) -> bool {
         !matches!(
             self,
-            Kind::Stroke | Kind::Line | Kind::Arrow | Kind::Image | Kind::UiSlider | Kind::UiProgress
+            Kind::Stroke | Kind::Line | Kind::Arrow | Kind::Image | Kind::Grid | Kind::UiSlider | Kind::UiProgress
         )
     }
 
@@ -143,6 +148,7 @@ impl Kind {
                 | Kind::Ellipse
                 | Kind::Diamond
                 | Kind::Doc
+                | Kind::Grid
                 | Kind::UiWindow
                 | Kind::UiPanel
                 | Kind::UiTabs
@@ -189,6 +195,7 @@ impl Kind {
             Kind::Arrow => "Arrow",
             Kind::Text => "Text",
             Kind::Doc => "Formatted note",
+            Kind::Grid => "Grid",
             Kind::Image => "Picture",
             Kind::UiWindow => "Window",
             Kind::UiButton => "Button",
@@ -207,6 +214,12 @@ impl Kind {
     /// Containers hold whatever is dropped inside them: move the container
     /// and its contents come along.
     pub fn is_container(self) -> bool {
+        self.confines() || self == Kind::Grid
+    }
+
+    /// Containers that keep their contents in: they are cut off at the edge,
+    /// and only leave with Alt held. Things come and go freely on a grid.
+    pub fn confines(self) -> bool {
         matches!(self, Kind::UiWindow | Kind::UiPanel | Kind::UiTabs)
     }
 }
@@ -240,6 +253,8 @@ pub struct Element {
     pub value: f32,
     /// Widget drawn greyed out.
     pub disabled: bool,
+    /// The cells, if this is a grid.
+    pub grid: Grid,
 }
 
 impl Element {
@@ -262,6 +277,7 @@ impl Element {
             parent: String::new(),
             value: kind.default_value(),
             disabled: false,
+            grid: Grid::default(),
         }
     }
 
@@ -381,6 +397,39 @@ fn set(map: &LoroMap, key: &str, value: impl Into<LoroValue>) {
     let _ = map.insert(key, value);
 }
 
+/// Every coloured cell is stored by itself, so that two people can colour
+/// different ones at the same time.
+const CELL: &str = "cell:";
+
+fn grid_from_value(v: &LoroValue) -> Grid {
+    let count = |key| i64_of(v, key).map(|n| n.clamp(1, MOST_CELLS as i64) as u16);
+    let cell = |(key, color): (&String, &LoroValue)| {
+        let (col, row) = key.strip_prefix(CELL)?.split_once(',')?;
+        let LoroValue::I64(color) = color else { return None };
+        Some(((col.parse().ok()?, row.parse().ok()?), unpack_color(*color)))
+    };
+    let usual = Grid::default();
+    Grid {
+        cols: count("cols").unwrap_or(usual.cols),
+        rows: count("rows").unwrap_or(usual.rows),
+        names: matches!(field(v, "names"), Some(LoroValue::Bool(true))),
+        cells: entries(v).into_iter().filter_map(cell).collect(),
+    }
+}
+
+fn put_grid(m: &LoroMap, grid: &Grid) {
+    set(m, "cols", grid.cols as i64);
+    set(m, "rows", grid.rows as i64);
+    set(m, "names", grid.names);
+    let old = grid_from_value(&m.get_value());
+    for cell in old.cells.keys().filter(|cell| !grid.cells.contains_key(cell)) {
+        let _ = m.delete(&format!("{CELL}{},{}", cell.0, cell.1));
+    }
+    for ((col, row), color) in &grid.cells {
+        set(m, &format!("{CELL}{col},{row}"), pack_color(*color));
+    }
+}
+
 fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
     let name = str_of(v, "kind");
     let kind = Kind::parse(&name)?;
@@ -407,6 +456,7 @@ fn element_from_value(id: &str, v: &LoroValue) -> Option<Element> {
             None => kind.default_value(),
         },
         disabled: matches!(field(v, "disabled"), Some(LoroValue::Bool(true))),
+        grid: if kind == Kind::Grid { grid_from_value(v) } else { Grid::default() },
     };
     if name == "note" {
         from_sticky_note(&mut el);
@@ -977,6 +1027,9 @@ impl Book {
             set(&m, "value", el.value as f64);
             set(&m, "disabled", el.disabled);
         }
+        if el.kind == Kind::Grid {
+            put_grid(&m, &el.grid);
+        }
         if !el.blob.is_empty() {
             set(&m, "blob", el.blob.as_str());
         }
@@ -1240,6 +1293,17 @@ pub struct ElementWire {
     parent: String,
     value: f32,
     disabled: bool,
+    /// Absent in what older versions copied.
+    #[serde(default)]
+    grid: Option<GridWire>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct GridWire {
+    cols: u16,
+    rows: u16,
+    names: bool,
+    cells: Vec<(Cell, [u8; 4])>,
 }
 
 impl From<&Element> for ElementWire {
@@ -1258,6 +1322,12 @@ impl From<&Element> for ElementWire {
             parent: el.parent.clone(),
             value: el.value,
             disabled: el.disabled,
+            grid: (el.kind == Kind::Grid).then(|| GridWire {
+                cols: el.grid.cols,
+                rows: el.grid.rows,
+                names: el.grid.names,
+                cells: el.grid.cells.iter().map(|(cell, c)| (*cell, c.to_srgba_unmultiplied())).collect(),
+            }),
         }
     }
 }
@@ -1283,6 +1353,12 @@ impl ElementWire {
             parent: self.parent.clone(),
             value: self.value,
             disabled: self.disabled,
+            grid: self.grid.as_ref().map_or_else(Grid::default, |grid| Grid {
+                cols: grid.cols.clamp(1, MOST_CELLS),
+                rows: grid.rows.clamp(1, MOST_CELLS),
+                names: grid.names,
+                cells: grid.cells.iter().map(|(cell, c)| (*cell, color(*c))).collect(),
+            }),
         };
         if self.kind == "note" {
             from_sticky_note(&mut el);
@@ -1294,6 +1370,26 @@ impl ElementWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grids_are_stored() {
+        let mut book = Book::create("a").unwrap();
+        let page = book.outline()[0].pages[0].id.clone();
+        let mut el = Element::new(Kind::Grid);
+        let red = Color32::from_rgb(0xE0, 0x31, 0x31);
+        el.grid = Grid { cols: 9, rows: 3, names: true, cells: [((8, 2), red), ((0, 0), red)].into() };
+        book.put_element(&page, &el);
+        assert_eq!(book.elements(&page)[0].grid, el.grid);
+        assert_eq!(ElementWire::from(&el).to_element().unwrap().grid, el.grid);
+        el.grid.cells.remove(&(0, 0));
+        book.put_element(&page, &el);
+        assert_eq!(book.elements(&page)[0].grid, el.grid);
+        // Copied by a version without grids.
+        let old = serde_json::to_value(ElementWire::from(&Element::new(Kind::Rect))).unwrap();
+        let mut old = old.as_object().unwrap().clone();
+        old.remove("grid");
+        assert!(serde_json::from_value::<ElementWire>(old.into()).unwrap().to_element().is_some());
+    }
 
     #[test]
     fn sticky_notes_become_formatted_notes() {

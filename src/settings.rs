@@ -131,7 +131,7 @@ impl Default for Settings {
             show_drafts: true,
             recent_colors: Vec::new(),
             keymap: Keymap::default(),
-            keymap_revision: 3,
+            keymap_revision: 4,
             layout: None,
             seen_layout: Layout::English,
             avatar: Vec::new(),
@@ -184,7 +184,10 @@ impl Settings {
         if revision < 3 {
             settings.keymap.inherit("Note", Action::Tool(Tool::Doc));
         }
-        settings.keymap_revision = 3;
+        if revision < 4 {
+            settings.keymap.introduce(Action::Tool(Tool::Grid));
+        }
+        settings.keymap_revision = 4;
         settings.avatar = std::fs::read(avatar_path()).unwrap_or_default();
         settings
     }

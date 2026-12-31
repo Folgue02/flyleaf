@@ -15,6 +15,7 @@ use crate::book::{Book, Element, Kind, new_id};
 use crate::flood::{self, Barrier};
 use crate::i18n::{t, tf};
 use crate::keys::{Action, Keymap, Layout};
+use crate::grid::{self, Cell, Change};
 use crate::markdown;
 use crate::theme::{self, Palette, font, page_font, pal};
 
@@ -34,6 +35,8 @@ pub enum Tool {
     Text,
     /// A note with formatting.
     Doc,
+    /// Cells to put things in.
+    Grid,
     UiWindow,
     UiButton,
     UiInput,
@@ -49,7 +52,7 @@ pub enum Tool {
 
 impl Tool {
     pub const BASIC: [Tool; 5] = [Tool::Select, Tool::Pan, Tool::Pen, Tool::Eraser, Tool::Fill];
-    pub const SHAPES: [Tool; 7] = [
+    pub const SHAPES: [Tool; 8] = [
         Tool::Rect,
         Tool::Ellipse,
         Tool::Diamond,
@@ -57,6 +60,7 @@ impl Tool {
         Tool::Arrow,
         Tool::Text,
         Tool::Doc,
+        Tool::Grid,
     ];
     /// Interface widgets, offered from the Widgets menu.
     pub const WIDGETS: [Tool; 11] = [
@@ -75,7 +79,7 @@ impl Tool {
 
     /// The tools that sit directly on the toolbar, in the order they get their
     /// default keys.
-    pub const ALL: [Tool; 12] = [
+    pub const ALL: [Tool; 13] = [
         Tool::Select,
         Tool::Pan,
         Tool::Pen,
@@ -88,6 +92,7 @@ impl Tool {
         Tool::Text,
         Tool::Doc,
         Tool::Fill,
+        Tool::Grid,
     ];
 
     pub fn name(self) -> &'static str {
@@ -104,6 +109,7 @@ impl Tool {
             Tool::Arrow => t("Arrow"),
             Tool::Text => t("Text"),
             Tool::Doc => t("Formatted note"),
+            Tool::Grid => t("Grid"),
             Tool::UiWindow => t("Window"),
             Tool::UiButton => t("Button"),
             Tool::UiInput => t("Text field"),
@@ -140,6 +146,7 @@ impl Tool {
             Tool::Arrow => icons::ARROW_UP_RIGHT,
             Tool::Text => icons::TEXT_T,
             Tool::Doc => icons::ARTICLE,
+            Tool::Grid => icons::GRID_NINE,
             Tool::UiWindow => icons::APP_WINDOW,
             Tool::UiButton => icons::CURSOR_CLICK,
             Tool::UiInput => icons::TEXTBOX,
@@ -154,7 +161,7 @@ impl Tool {
         }
     }
 
-    fn kind(self) -> Option<Kind> {
+    pub fn kind(self) -> Option<Kind> {
         Some(match self {
             Tool::Rect => Kind::Rect,
             Tool::Ellipse => Kind::Ellipse,
@@ -162,6 +169,7 @@ impl Tool {
             Tool::Line => Kind::Line,
             Tool::Arrow => Kind::Arrow,
             Tool::Doc => Kind::Doc,
+            Tool::Grid => Kind::Grid,
             Tool::UiWindow => Kind::UiWindow,
             Tool::UiButton => Kind::UiButton,
             Tool::UiInput => Kind::UiInput,
@@ -337,6 +345,8 @@ pub struct Canvas {
     poured: Option<(u64, String, Pour)>,
     /// The lines that show what the current drag lines up with.
     guides: Vec<[Pos2; 2]>,
+    /// For measuring text; there once the page has been drawn.
+    ctx: Option<egui::Context>,
 }
 
 impl Default for Canvas {
@@ -369,6 +379,7 @@ impl Default for Canvas {
             last_rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             poured: None,
             guides: Vec::new(),
+            ctx: None,
         }
     }
 }
@@ -430,6 +441,19 @@ fn is_solid(el: &Element) -> bool {
     }
 }
 
+fn square(r: Rect) -> Vec<Pos2> {
+    vec![r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()]
+}
+
+/// What the paint bucket stops at when used at `p`: the edge of the element,
+/// or for grids that of the cell.
+fn edge_at(el: &Element, p: Pos2) -> Vec<Pos2> {
+    match el.grid.cell_at(el.rect(), p).filter(|_| el.kind == Kind::Grid) {
+        Some(cell) => square(el.grid.cell_rect(el.rect(), cell)),
+        None => edge_of(el),
+    }
+}
+
 /// The edge of an element, in page coordinates.
 fn edge_of(el: &Element) -> Vec<Pos2> {
     let r = el.rect();
@@ -443,6 +467,7 @@ fn edge_of(el: &Element) -> Vec<Pos2> {
                 r.center() + vec2(cos * r.width(), sin * r.height()) / 2.0
             })
             .collect(),
+        Kind::Grid => square(r),
         Kind::Diamond => rounded_polygon(
             &[r.center_top(), r.right_center(), r.center_bottom(), r.left_center()],
             corner(r),
@@ -703,6 +728,7 @@ fn default_size(kind: Kind) -> Vec2 {
         Kind::Line | Kind::Arrow => vec2(120.0, 0.0),
         Kind::Text => vec2(240.0, 22.0),
         Kind::Doc => vec2(320.0, 48.0),
+        Kind::Grid => vec2(384.0, 384.0),
         _ => vec2(140.0, 90.0),
     }
 }
@@ -759,14 +785,14 @@ impl Canvas {
         if ground.is_some_and(|i| self.elements[i].kind.is_widget() && !self.elements[i].kind.takes_fill()) {
             return None;
         }
-        let limit = ground.map(|i| edge_of(&self.elements[i]));
+        let limit = ground.map(|i| edge_at(&self.elements[i], p));
         let mut barriers = Vec::new();
         for (i, el) in self.elements.iter().enumerate().skip(ground.unwrap_or(0)) {
             let unlined = el.kind == Kind::Text || (el.kind == Kind::Stroke && el.width == 0.0);
             if unlined {
                 continue;
             }
-            let mut line = edge_of(el);
+            let mut line = edge_at(el, p);
             if !matches!(el.kind, Kind::Line | Kind::Arrow | Kind::Stroke) {
                 line.extend(line.first().copied());
             }
@@ -782,7 +808,7 @@ impl Canvas {
         // stays with it when it is moved.
         let whole = target.filter(|el| {
             let tolerance = if el.kind == Kind::Stroke { 0.02 } else { 0.05 };
-            area.enclosed && area.is_inside_of(&edge_of(el), tolerance)
+            area.enclosed && area.is_inside_of(&edge_at(el, p), tolerance)
         });
         // Directly on the ground, below the lines around the area.
         let z = match ground {
@@ -826,6 +852,16 @@ impl Canvas {
         if let Some(mut el) = pour.whole.as_ref().and_then(|id| self.find(id)).cloned() {
             let see_through = self.see_through && !el.kind.is_paper();
             let fill = self.fill.map(|c| fill_ink(c, see_through));
+            if el.kind == Kind::Grid {
+                let Some(cell) = el.grid.cell_at(el.rect(), at) else { return };
+                match fill {
+                    Some(fill) => el.grid.cells.insert(cell, fill),
+                    None => el.grid.cells.remove(&cell),
+                };
+                book.put_element(page, &el);
+                self.commit(book, page);
+                return;
+            }
             if el.fill == fill {
                 return;
             }
@@ -1022,6 +1058,7 @@ impl Canvas {
         }
         self.commit(book, page);
         self.fix_stacking(book, page);
+        self.settle(book, page, &pasted, &[]);
         self.selection = pasted;
         self.tool = Tool::Select;
     }
@@ -1034,7 +1071,7 @@ impl Canvas {
             if !ids.contains(&el.id) || ids.contains(&el.parent) {
                 continue;
             }
-            let Some(parent) = self.find(&el.parent) else { continue };
+            let Some(parent) = self.find(&el.parent).filter(|c| c.kind.confines()) else { continue };
             let (r, pr) = (el.rect(), parent.rect());
             // Something larger than its container is pinned to the top left.
             let (l, t) = (pr.left() - r.left(), pr.top() - r.top());
@@ -1047,7 +1084,7 @@ impl Canvas {
 
     /// Resize, keeping the dragged corner inside the element's container.
     fn resized_in(&self, orig: &Element, handle: usize, cur: Pos2) -> Element {
-        let cur = match self.find(&orig.parent) {
+        let cur = match self.find(&orig.parent).filter(|c| c.kind.confines()) {
             Some(parent) => parent.rect().clamp(cur),
             None => cur,
         };
@@ -1072,7 +1109,9 @@ impl Canvas {
         let mut id = container;
         for _ in 0..8 {
             let Some(el) = self.find(id) else { break };
-            clip = clip.intersect(view.rect(self.shown_rect(el)));
+            if el.kind.confines() {
+                clip = clip.intersect(view.rect(self.shown_rect(el)));
+            }
             id = &el.parent;
         }
         clip
@@ -1095,18 +1134,13 @@ impl Canvas {
 
     /// The topmost container under the centre of `el`, ignoring `exclude`.
     fn container_at(&self, el: &Element, exclude: &[String]) -> String {
-        let center = el.rect().center();
-        self.elements
-            .iter()
-            .rev()
-            .find(|c| {
-                c.kind.is_container()
-                    && c.id != el.id
-                    && !exclude.contains(&c.id)
-                    && c.rect().contains(center)
-            })
-            .map(|c| c.id.clone())
-            .unwrap_or_default()
+        let found = self.container_under(el.rect().center(), |c| c.id == el.id || exclude.contains(&c.id));
+        found.map(|c| c.id.clone()).unwrap_or_default()
+    }
+
+    /// The topmost container at `p`, leaving some out.
+    fn container_under(&self, p: Pos2, skip: impl Fn(&Element) -> bool) -> Option<&Element> {
+        self.elements.iter().rev().find(|c| c.kind.is_container() && !skip(c) && c.rect().contains(p))
     }
 
     /// Make sure everything inside a container is painted above it.
@@ -1237,16 +1271,13 @@ impl Canvas {
         tool.kind().map_or(Vec2::ZERO, |kind| default_size(kind) * self.zoom)
     }
 
-    /// The one selected element, if it is an interface widget.
-    pub fn selected_widget(&self) -> Option<&Element> {
-        match self.selection.as_slice() {
-            [only] => self.find(only).filter(|el| el.kind.is_widget()),
-            _ => None,
-        }
-    }
-
-    /// Store a changed copy of an element (from the properties panel).
+    /// Store a changed copy of an element (from its settings).
     pub fn update_element(&mut self, book: &mut Book, page: &str, el: &Element) {
+        if let Some(old) = self.find(&el.id) {
+            for inner in self.carried(old, el) {
+                book.put_element(page, &inner);
+            }
+        }
         book.put_element(page, el);
         self.commit(book, page);
     }
@@ -1274,6 +1305,9 @@ impl Canvas {
         el.parent = self.container_at(&el, &[]);
         book.put_element(page, &el);
         self.commit(book, page);
+        if d.x.abs() < 6.0 || d.y.abs() < 6.0 {
+            self.settle(book, page, std::slice::from_ref(&el.id), &[]);
+        }
         self.selection = vec![el.id.clone()];
         self.tool = Tool::Select;
         if kind.is_paper() {
@@ -1349,7 +1383,12 @@ impl Canvas {
                     moved
                 })
                 .collect(),
-            Drag::Resize { handle, orig, cur } => vec![self.resized_in(orig, *handle, *cur)],
+            Drag::Resize { handle, orig, cur } => {
+                let el = self.resized_in(orig, *handle, *cur);
+                let mut all = self.carried(orig, &el);
+                all.insert(0, el);
+                all
+            }
             _ => Vec::new(),
         }
     }
@@ -1414,6 +1453,7 @@ impl Canvas {
         el.parent = self.container_at(&el, &[]);
         book.put_element(page, &el);
         self.commit(book, page);
+        self.settle(book, page, std::slice::from_ref(&el.id), &[]);
         self.selection = vec![el.id];
         self.tool = Tool::Select;
         Ok(())
@@ -1529,6 +1569,9 @@ impl Canvas {
             }
         }
         self.commit(book, page);
+        if el.kind == Kind::Text {
+            self.settle(book, page, std::slice::from_ref(&el.id), std::slice::from_ref(&el.parent));
+        }
     }
 
     /// What is selected once a selection frame from `start` to `cur` is let
@@ -1544,11 +1587,198 @@ impl Canvas {
         ids
     }
 
+    /// The grids and other containers these are in now.
+    fn parents(&self, ids: &[String]) -> Vec<String> {
+        ids.iter().filter_map(|id| self.find(id)).map(|el| el.parent.clone()).collect()
+    }
+
+    /// The contents of a grid after it changes from `old` to `new`.
+    fn carried(&self, old: &Element, new: &Element) -> Vec<Element> {
+        if new.kind != Kind::Grid || (old.rect() == new.rect() && old.grid == new.grid) {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for el in self.elements.iter().filter(|el| el.parent == old.id) {
+            let change = grid::carry((&old.grid, old.rect()), (&new.grid, new.rect()), el.rect());
+            out.extend(self.changed(el, change));
+        }
+        out
+    }
+
+    /// An element after a change, with what is in it. Only drawings, shapes
+    /// and pictures are scaled; the rest is moved.
+    fn changed(&self, el: &Element, change: Change) -> Vec<Element> {
+        let mut new = el.clone();
+        if scales(el.kind) {
+            let at = change.at(pos2(el.x, el.y));
+            (new.x, new.y) = (at.x, at.y);
+            new.w *= change.scale.x;
+            new.h *= change.scale.y;
+            return vec![new];
+        }
+        let by = change.at(el.rect().center()) - el.rect().center();
+        let inside = self.with_contents(std::slice::from_ref(&el.id));
+        let moved = |el: &Element| Element { x: el.x + by.x, y: el.y + by.y, ..el.clone() };
+        self.elements.iter().filter(|el| inside.contains(&el.id)).map(moved).collect()
+    }
+
+    /// The things among `ids` that are not inside another one of them.
+    fn outermost(&self, ids: &[String]) -> Vec<&Element> {
+        ids.iter().filter_map(|id| self.find(id)).filter(|el| !ids.contains(&el.parent)).collect()
+    }
+
+    /// Whether a cell has something in it, other than `ids`. Drawings do not
+    /// count: they may well be what the cell looks like.
+    fn cell_taken(&self, board: &Element, cell: Cell, ids: &[String]) -> bool {
+        let area = board.grid.cell_rect(board.rect(), cell);
+        self.elements.iter().any(|el| {
+            el.parent == board.id
+                && !ids.contains(&el.id)
+                && el.kind != Kind::Stroke
+                && !el.kind.is_linear()
+                && area.contains(el.rect().center())
+        })
+    }
+
+    /// Where these end up when they are dropped: how far they move, and the
+    /// grid they come into as one piece, if there is one. Things larger than
+    /// a cell go to the one under the mouse, not to the one in their middle.
+    fn drop_of(&self, start: Pos2, cur: Pos2, ids: &[String]) -> (Vec2, Option<&Element>) {
+        let by = cur - start;
+        let roots = self.outermost(ids);
+        let Some(bounds) = roots.iter().map(|el| el.rect()).reduce(|a, b| a.union(b)) else { return (by, None) };
+        let kept = |el: &&Element| self.find(&el.parent).is_some_and(|c| c.kind.confines());
+        if !one_piece(&roots) || roots.iter().any(kept) {
+            return (by, None);
+        }
+        let grid_at = |p| self.container_under(p, |c| ids.contains(&c.id)).filter(|c| c.kind == Kind::Grid);
+        let shrinks = |el: &&Element| match el.kind {
+            Kind::Line | Kind::Arrow => roots.len() > 1,
+            Kind::Text | Kind::Doc => true,
+            kind => scales(kind),
+        };
+        if let Some(board) = grid_at(cur).filter(|board| roots.iter().any(|el| el.parent != board.id)) {
+            let size = board.grid.cell_size(board.rect());
+            let large = bounds.width() > size.x || bounds.height() > size.y;
+            if large && roots.iter().all(shrinks) {
+                return (cur - bounds.center(), Some(board));
+            }
+        }
+        (by, grid_at(bounds.center() + by))
+    }
+
+    /// Put things that were dropped on a grid in the middle of their cell.
+    /// `before` says where each was; what comes from elsewhere is made to fit.
+    fn settle(&mut self, book: &mut Book, page: &str, ids: &[String], before: &[String]) {
+        let mut groups: Vec<Vec<&Element>> = Vec::new();
+        let roots = self.outermost(ids);
+        let on_grid: Vec<&Element> = roots
+            .into_iter()
+            .filter(|el| self.find(&el.parent).is_some_and(|c| c.kind == Kind::Grid))
+            .collect();
+        let Some(board) = on_grid.first().and_then(|el| self.find(&el.parent)) else { return };
+        let Some(bounds) = on_grid.iter().map(|el| el.rect()).reduce(|a, b| a.union(b)) else { return };
+        let size = board.grid.cell_size(board.rect());
+        if one_piece(&on_grid) || (bounds.width() <= size.x && bounds.height() <= size.y) {
+            groups.push(on_grid);
+        } else {
+            // Several pieces, each in a cell of its own.
+            groups.extend(on_grid.into_iter().map(|el| vec![el]));
+        }
+        let mut changed = Vec::new();
+        for group in groups {
+            let entering = group.iter().any(|el| !before.contains(&el.parent));
+            changed.extend(self.settled(board, &group, entering));
+        }
+        if changed.is_empty() {
+            return;
+        }
+        for el in changed {
+            book.put_element(page, &el);
+        }
+        self.commit(book, page);
+    }
+
+    /// One thing, or a drawing made of several, in the middle of its cell.
+    fn settled(&self, board: &Element, group: &[&Element], entering: bool) -> Vec<Element> {
+        let Some(bounds) = group.iter().map(|el| el.rect()).reduce(|a, b| a.union(b)) else { return Vec::new() };
+        let Some(cell) = board.grid.cell_at(board.rect(), bounds.center()) else { return Vec::new() };
+        let area = board.grid.cell_rect(board.rect(), cell);
+        let inner = area.shrink(area.width().min(area.height()) * 0.08);
+        if let ([el], Some(ctx)) = (group, &self.ctx) {
+            if let Some(mut el) = fit_text(ctx, el, inner, entering) {
+                el.x = inner.center().x - el.w / 2.0;
+                el.y = inner.center().y - el.h / 2.0;
+                return vec![el];
+            }
+        }
+        let small = bounds.width() <= area.width() && bounds.height() <= area.height();
+        let line = group.len() == 1 && group[0].kind.is_linear();
+        let scalable = group.iter().all(|el| scales(el.kind));
+        // An arrow between cells, a marked area or a window stay as they are.
+        if !small && (!entering || line || !scalable) {
+            return Vec::new();
+        }
+        let scale = if entering && scalable {
+            (inner.width() / bounds.width().max(0.01)).min(inner.height() / bounds.height().max(0.01)).min(1.0)
+        } else {
+            1.0
+        };
+        let ids: Vec<String> = group.iter().map(|el| el.id.clone()).collect();
+        // Next to what is there already, not on top of it.
+        let to = if self.cell_taken(board, cell, &ids) {
+            let room = ((area.size() - bounds.size() * scale) / 2.0).max(Vec2::ZERO);
+            area.center() + (bounds.center() - area.center()).clamp(-room, room)
+        } else {
+            area.center()
+        };
+        let change = Change::around(bounds.center(), to, Vec2::splat(scale));
+        group.iter().flat_map(|el| self.changed(el, change)).collect()
+    }
+
+    /// The cell that what is being moved would settle in.
+    fn landing(&self) -> Option<(&Element, Cell)> {
+        let Drag::Move { start, cur, ids, .. } = &self.drag else { return None };
+        let (by, board) = self.drop_of(*start, *cur, ids);
+        let board = board.filter(|_| start != cur)?;
+        let roots = self.outermost(ids);
+        let entering = roots.iter().any(|el| el.parent != board.id);
+        let moved: Vec<Element> =
+            roots.iter().map(|el| Element { x: el.x + by.x, y: el.y + by.y, ..(*el).clone() }).collect();
+        if self.settled(board, &moved.iter().collect::<Vec<_>>(), entering).is_empty() {
+            return None;
+        }
+        let bounds = moved.iter().map(|el| el.rect()).reduce(|a, b| a.union(b))?;
+        Some((board, board.grid.cell_at(board.rect(), bounds.center())?))
+    }
+
+    /// The selected element that has settings to show, and where it is on
+    /// screen. Not while it is being dragged or written in.
+    pub fn settings_of(&self) -> Option<(&Element, Rect)> {
+        let [only] = self.selection.as_slice() else { return None };
+        let el = self.find(only).filter(|el| el.kind.is_widget() || el.kind == Kind::Grid)?;
+        if self.editing.is_some() || !matches!(self.drag, Drag::None) {
+            return None;
+        }
+        let view = View { origin: self.last_rect.min.to_vec2() + self.pan, zoom: self.zoom };
+        Some((el, view.rect(el.rect())))
+    }
+
+    /// What is directly inside this one, and what this one is in.
+    pub fn contents_of(&self, id: &str) -> Vec<&Element> {
+        self.elements.iter().filter(|el| el.parent == id).collect()
+    }
+
+    pub fn container_of(&self, el: &Element) -> Option<&Element> {
+        self.find(&el.parent)
+    }
+
     /// Pull what is being moved or resized into line with what is around it,
     /// when it is close, and note the guides that show it.
     fn line_up(&mut self, snap: bool, visible: Rect) {
         self.guides.clear();
-        if !snap {
+        // On a grid, it goes to the middle of its cell instead.
+        if !snap || self.landing().is_some() {
             return;
         }
         let (parent, ids) = match &self.drag {
@@ -1628,8 +1858,12 @@ impl Canvas {
                 }
             }
             Drag::Move { start, cur, ids, free } => {
-                let d = cur - start;
-                if d != Vec2::ZERO {
+                if cur != start {
+                    // Holding Ctrl leaves them where they are put.
+                    let settle = !painter.ctx().input(|i| i.modifiers.command);
+                    let (d, board) = if settle { self.drop_of(start, cur, &ids) } else { (cur - start, None) };
+                    let board = board.map(|board| board.id.clone());
+                    let before = self.parents(&ids);
                     for id in &ids {
                         if let Some(mut el) = self.find(id).cloned() {
                             el.x += d.x;
@@ -1637,15 +1871,18 @@ impl Canvas {
                             // Contents stay in their container. Only loose
                             // elements, and ones pulled out with Alt, are
                             // re-homed to whatever they were dropped on.
-                            let homeless = self.find(&el.parent).is_none();
+                            let homeless = self.find(&el.parent).is_none_or(|c| !c.kind.confines());
                             if !ids.contains(&el.parent) && (free || homeless) {
-                                el.parent = self.container_at(&el, &ids);
+                                el.parent = board.clone().unwrap_or_else(|| self.container_at(&el, &ids));
                             }
                             book.put_element(page, &el);
                         }
                     }
                     self.commit(book, page);
                     self.fix_stacking(book, page);
+                    if settle {
+                        self.settle(book, page, &ids, &before);
+                    }
                 }
             }
             Drag::Resize { handle, orig, cur } => {
@@ -1653,6 +1890,9 @@ impl Canvas {
                 if el.kind == Kind::Doc {
                     el.w = el.w.max(80.0);
                     el.h = el.h.max(doc_height(painter, &el));
+                }
+                for inner in self.carried(&orig, &el) {
+                    book.put_element(page, &inner);
                 }
                 book.put_element(page, &el);
                 self.commit(book, page);
@@ -1787,6 +2027,7 @@ impl Canvas {
                 self.pan += scroll;
             }
         }
+        self.ctx = Some(ctx.clone());
         let (shift, space) = ctx.input(|i| (i.modifiers.shift, i.key_down(Key::Space)));
         let space = space && self.editing.is_none() && !ctx.egui_wants_keyboard_input();
         let panning = self.tool == Tool::Pan || space;
@@ -1942,7 +2183,7 @@ impl Canvas {
                     if self.hit_test(at, tol).is_some_and(|id| {
                         // Empty space inside a window or panel counts as page.
                         self.find(&id).is_none_or(|el| {
-                            !el.kind.is_container() || at.y - el.rect().top() <= 26.0
+                            !el.kind.is_container() || (el.kind.confines() && at.y - el.rect().top() <= 26.0)
                         })
                     }) {
                         // The middle of a shape is a place to write; its edge
@@ -2088,6 +2329,11 @@ impl Canvas {
             _ => None,
         };
         let marked = caught.as_ref().unwrap_or(&self.selection);
+        // The contents of a grid move along while it is resized.
+        let carried = match &self.drag {
+            Drag::Resize { handle, orig, cur } => self.carried(orig, &self.resized_in(orig, *handle, *cur)),
+            _ => Vec::new(),
+        };
         for el in &self.elements {
             // Somebody else is dragging this one: their live copy is painted below.
             if drafts.iter().any(|d| d.id == el.id) {
@@ -2104,7 +2350,7 @@ impl Canvas {
                 Drag::Resize { handle, orig, cur } if orig.id == el.id => {
                     Cow::Owned(self.resized_in(orig, *handle, *cur))
                 }
-                _ => Cow::Borrowed(el),
+                _ => Cow::Borrowed(carried.iter().find(|c| c.id == el.id).unwrap_or(el)),
             };
             // Contents are cut off at the edges of their container, except
             // while being pulled out of it.
@@ -2126,6 +2372,13 @@ impl Canvas {
             }
         }
 
+        // Show which cell of a grid it would go to.
+        let ctrl = ctx.input(|i| i.modifiers.command);
+        if let Some((board, cell)) = self.landing().filter(|_| !ctrl) {
+            let area = view.rect(board.grid.cell_rect(board.rect(), cell));
+            painter.rect(area, 0, p.accent.gamma_multiply(0.12), Stroke::new(2.0, p.accent), StrokeKind::Inside);
+        }
+
         // Show which window or panel a dragged element would land in.
         if let Drag::Move { start, cur, ids, free } = &self.drag {
             if cur != start {
@@ -2135,7 +2388,7 @@ impl Canvas {
                     moved.x += cur.x - start.x;
                     moved.y += cur.y - start.y;
                     let target = self.container_at(&moved, ids);
-                    if let Some(container) = self.find(&target) {
+                    if let Some(container) = self.find(&target).filter(|c| c.kind.confines()) {
                         painter.rect_stroke(
                             view.rect(container.rect()).expand(2.0),
                             4,
@@ -2597,6 +2850,41 @@ fn guides_for(moving: Rect, lines: &[(f32, bool)], targets: &[Rect], axis: usize
     guides.into_iter().map(|(line, _)| line).collect()
 }
 
+/// Whether these belong together: a single thing, or a drawing of several.
+fn one_piece(els: &[&Element]) -> bool {
+    els.len() == 1 || els.iter().any(|el| el.kind == Kind::Stroke || el.kind.is_linear())
+}
+
+/// Whether a thing can be made smaller to fit in a cell, and looks the same.
+fn scales(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Stroke | Kind::Rect | Kind::Ellipse | Kind::Diamond | Kind::Line | Kind::Arrow | Kind::Image
+    )
+}
+
+/// Text or a note with the size it needs in a cell. `None` for other things.
+fn fit_text(ctx: &egui::Context, el: &Element, inner: Rect, entering: bool) -> Option<Element> {
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    let mut el = el.clone();
+    match el.kind {
+        Kind::Text => {
+            let size = painter.layout(el.text.clone(), page_font(el.font), Color32::WHITE, inner.width().max(10.0)).size();
+            if el.text.is_empty() {
+                return None;
+            }
+            el.w = size.x.ceil() + 1.0;
+            el.h = size.y.max(el.font * 1.3);
+        }
+        Kind::Doc if entering || el.rect().width() <= inner.width() * 1.2 => {
+            el.w = el.w.min(inner.width()).max(40.0);
+            el.h = doc_height(&painter, &el).max(el.h.min(inner.height()));
+        }
+        _ => return None,
+    }
+    Some(el)
+}
+
 /// Room between the edge of a formatted note and its text.
 pub const DOC_PAD: f32 = 12.0;
 
@@ -2711,6 +2999,33 @@ fn paint_element(
             if let Some(laid) = laid {
                 let painter = painter.with_clip_rect(paper.intersect(painter.clip_rect()));
                 laid.paint(&painter, r.min + Vec2::splat(pad), &inks);
+            }
+        }
+        Kind::Grid => {
+            if let Some(fill) = fill {
+                painter.rect_filled(r, 0, fill);
+            }
+            for (cell, color) in el.grid.colors() {
+                painter.rect_filled(el.grid.cell_rect(r, cell), 0, adapt(color, p.dark));
+            }
+            let thin = Stroke::new((el.width * zoom * 0.5).max(0.5), ink.gamma_multiply(0.7));
+            for line in grid::dividers(&el.grid, r) {
+                painter.line_segment(line, thin);
+            }
+            painter.rect_stroke(r, 0, Stroke::new((el.width * zoom).max(0.8), ink), StrokeKind::Middle);
+            let size = el.grid.cell_size(r);
+            let letter = (size.x.min(size.y) * 0.2).min(12.0 * zoom);
+            if el.grid.names && letter >= 5.0 {
+                for col in 0..el.grid.cols {
+                    for row in 0..el.grid.rows {
+                        let at = el.grid.cell_rect(r, (col, row)).min + Vec2::splat(letter * 0.3);
+                        if painter.clip_rect().expand(20.0).contains(at) {
+                            let paper = el.grid.cells.get(&(col, row)).map(|c| adapt(*c, p.dark)).unwrap_or(fill.unwrap_or(p.canvas));
+                            let color = doc_ink(ink, paper).gamma_multiply(0.6);
+                            painter.text(at, Align2::LEFT_TOP, grid::cell_name((col, row)), font(letter), color);
+                        }
+                    }
+                }
             }
         }
         Kind::Image => match texture {

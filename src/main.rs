@@ -12,6 +12,7 @@
 //! - `connections` the buttons for that
 //! - `export`   pages, sections and books described in Markdown, for `mcp`
 //! - `fit`      what bars leave out when the window is small
+//! - `grid`     the cells of grids
 //! - `finder`   the box that finds pages and actions as you type
 //! - `fuzzy`    the matching behind it
 //! - `commands` the actions it offers
@@ -41,6 +42,7 @@ mod finder;
 mod fit;
 mod flood;
 mod fuzzy;
+mod grid;
 mod handover;
 mod i18n;
 mod keys;

@@ -261,6 +261,23 @@ fn element(out: &mut String, book: &Book, el: &Element) {
             let _ = writeln!(out, r#"<polygon points="{points}" fill="{fill}" stroke="{ink}" stroke-width="{sw}"/>"#);
             text_block(out, r.shrink(4.0), text, el.font, &ink, Across::Center, Down::Middle);
         }
+        Kind::Grid => {
+            let _ = writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="{fill}"/>"#);
+            for (cell, color) in el.grid.colors() {
+                let c = el.grid.cell_rect(r, cell);
+                let _ = writeln!(out, r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{}"/>"#, c.left(), c.top(), c.width(), c.height(), hex(color));
+            }
+            for [a, b] in crate::grid::dividers(&el.grid, r) {
+                let _ = writeln!(out, r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{ink}" stroke-width="{}" stroke-opacity="0.7"/>"#, a.x, a.y, b.x, b.y, sw * 0.5);
+            }
+            let _ = writeln!(out, r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" fill="none" stroke="{ink}" stroke-width="{sw}"/>"#);
+            // Always named, so that Claude can say which cell it means.
+            let letter = (el.grid.cell_size(r).min_elem() * 0.2).min(12.0);
+            for (col, row) in (0..el.grid.cols).flat_map(|col| (0..el.grid.rows).map(move |row| (col, row))).filter(|_| letter >= 4.0) {
+                let at = el.grid.cell_rect(r, (col, row)).min;
+                let _ = writeln!(out, r#"<text x="{}" y="{}" font-size="{letter}" fill="{WEAK}">{}</text>"#, at.x + letter * 0.3, at.y + letter * 1.2, crate::grid::cell_name((col, row)));
+            }
+        }
         Kind::Line | Kind::Arrow => {
             let (a, b) = (pos2(el.x, el.y), pos2(el.x + el.w, el.y + el.h));
             let _ = writeln!(out, r#"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="{ink}" stroke-width="{sw}" stroke-linecap="round"/>"#, a.x, a.y, b.x, b.y);

@@ -105,7 +105,7 @@ impl Command {
             ResetView => (icons::MAGNIFYING_GLASS, t("Reset the view")),
             Outline => (icons::SIDEBAR_SIMPLE, t("Show or hide the contents")),
             Widgets => (icons::SQUARES_FOUR, t("Show or hide the palette of interface widgets")),
-            Grid => (icons::GRID_FOUR, t("Show or hide the grid")),
+            Grid => (icons::GRID_FOUR, t("Show or hide the page grid")),
             Minimap => (icons::MAP_TRIFOLD, t("Show or hide the minimap")),
             Comments => (icons::NOTE_PENCIL, t("Comments")),
             Chat => (icons::CHAT_CIRCLE_TEXT, t("Chat")),

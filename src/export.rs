@@ -7,6 +7,7 @@ use std::fmt::Write as _;
 use egui::{Pos2, Rect};
 
 use crate::book::{Book, Comment, Element, Kind, branch};
+use crate::grid::cell_name;
 
 /// How much of the book to export.
 pub enum Scope {
@@ -82,6 +83,9 @@ fn describe(el: &Element, els: &[Element]) -> String {
             let chosen = tabs.get(el.value.round().max(0.0) as usize).copied().unwrap_or("");
             let _ = write!(out, " with tabs [{}], \"{chosen}\" selected", tabs.join(", "));
         }
+        Kind::Grid => {
+            let _ = write!(out, " of {} columns × {} rows (cells are named like C4: column C, row 4)", el.grid.cols, el.grid.rows);
+        }
         _ if !text.is_empty() => {
             let _ = write!(out, " \"{text}\"");
         }
@@ -111,6 +115,18 @@ fn describe(el: &Element, els: &[Element]) -> String {
             if !fill.is_opaque() {
                 out.push_str(" (see-through)");
             }
+        }
+    }
+    if el.kind == Kind::Grid {
+        let colors: Vec<String> =
+            el.grid.colors().map(|(cell, color)| format!("{} {}", cell_name(cell), hex(color))).collect();
+        if !colors.is_empty() {
+            let _ = write!(out, ", coloured cells: {}", colors.join(", "));
+        }
+    }
+    if let Some(board) = els.iter().find(|board| board.id == el.parent && board.kind == Kind::Grid) {
+        if let Some(cell) = board.grid.cell_at(board.rect(), r.center()) {
+            let _ = write!(out, ", in cell {}", cell_name(cell));
         }
     }
     out

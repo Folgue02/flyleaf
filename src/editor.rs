@@ -174,6 +174,8 @@ pub struct Editor {
     mixing: Option<Mixing>,
     icon_picker: Picker<anyhow::Result<Vec<u8>>>,
     image_picker: Picker<std::io::Result<Vec<u8>>>,
+    /// The element whose settings were hidden, while it stays selected.
+    settings_closed: Option<String>,
 }
 
 impl Drop for Editor {
@@ -222,6 +224,7 @@ impl Editor {
             mixing: None,
             icon_picker: Picker::default(),
             image_picker: Picker::default(),
+            settings_closed: None,
         }
     }
 
@@ -535,6 +538,13 @@ impl Editor {
                 });
             }
         });
+        // Clicking it again brings its settings back.
+        if self.canvas.selection.len() != 1 || self.settings_closed.as_ref() != self.canvas.selection.first() {
+            self.settings_closed = None;
+        }
+        if self.page.is_some() && self.canvas.keys_enabled {
+            self.element_settings(&ctx);
+        }
         self.palette_dragging(&ctx);
         self.send_presence(&ctx, settings, cursor);
         out
@@ -649,58 +659,6 @@ impl Editor {
                     });
                 });
 
-            // Properties of the selected widget, pinned to the bottom.
-            let selected = self.canvas.selected_widget().cloned();
-            if let (Some(el), Some(page)) = (selected, self.page.clone()) {
-                Panel::bottom("palette-props")
-                    .frame(Frame::new().inner_margin(Margin::same(8)))
-                    .show(ui, |ui| {
-                        let mut edited = el.clone();
-                        ui.label(RichText::new(t(el.kind.label())).size(12.5).strong());
-                        ui.add_space(2.0);
-                        if el.kind.is_switch() {
-                            let mut on = edited.value >= 0.5;
-                            let label = match el.kind {
-                                Kind::UiToggle => t("On"),
-                                Kind::UiRadio => t("Selected"),
-                                _ => t("Checked"),
-                            };
-                            theme::checkbox(ui, &mut on, label);
-                            edited.value = if on { 1.0 } else { 0.0 };
-                        }
-                        if el.kind.is_level() {
-                            let mut percent = (edited.value * 100.0).round();
-                            ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"));
-                            edited.value = percent / 100.0;
-                        }
-                        if el.kind == Kind::UiTabs {
-                            let tabs: Vec<&str> =
-                                el.text.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
-                            ui.label(RichText::new(t("Selected tab")).size(11.5).color(p.text_weak));
-                            for (i, tab) in tabs.iter().enumerate() {
-                                if ui.radio(edited.value.round() as usize == i, *tab).clicked() {
-                                    edited.value = i as f32;
-                                }
-                            }
-                        }
-                        theme::checkbox(ui, &mut edited.disabled, t("Disabled"));
-                        if el.kind.has_text() {
-                            ui.add_space(2.0);
-                            let hint = if el.kind == Kind::UiTabs {
-                                t("Double-click it to edit the tab names, separated by commas.")
-                            } else if el.kind.is_container() {
-                                t("Double-click its title to rename it.")
-                            } else {
-                                t("Double-click it on the page to edit its label.")
-                            };
-                            ui.label(RichText::new(t(hint)).size(11.0).color(p.text_weak));
-                        }
-                        if edited != el {
-                            self.canvas.update_element(&mut self.book, &page, &edited);
-                        }
-                    });
-            }
-
             CentralPanel::default().frame(Frame::new().inner_margin(Margin::same(6))).show(ui, |ui| {
                 ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
@@ -754,6 +712,107 @@ impl Editor {
                 });
             });
         });
+    }
+
+    /// The settings of the selected widget or grid, right beside it.
+    fn element_settings(&mut self, ctx: &egui::Context) {
+        const WIDTH: f32 = 196.0;
+        let Some((el, spot)) = self.canvas.settings_of().map(|(el, spot)| (el.clone(), spot)) else { return };
+        if self.settings_closed.as_ref() == Some(&el.id) {
+            return;
+        }
+        let Some(page) = self.page.clone() else { return };
+        let room = self.canvas.screen_rect().shrink(8.0);
+        if !room.intersects(spot) {
+            return;
+        }
+        let outer = WIDTH + 22.0;
+        let x = if spot.right() + 14.0 + outer <= room.right() {
+            spot.right() + 14.0
+        } else if spot.left() - 14.0 - outer >= room.left() {
+            spot.left() - 14.0 - outer
+        } else {
+            room.right() - outer
+        };
+        let item = |el: &Element| {
+            let icon = Tool::ALL.into_iter().chain(Tool::WIDGETS).find(|tool| tool.kind() == Some(el.kind));
+            let icon = match el.kind {
+                Kind::Text => icons::TEXT_T,
+                Kind::Stroke => icons::SCRIBBLE,
+                Kind::Image => icons::IMAGE,
+                _ => icon.map_or(icons::SHAPES, Tool::icon),
+            };
+            let text = el.text.lines().next().unwrap_or("").trim();
+            format!("{icon}  {}", if text.is_empty() { t(el.kind.label()) } else { text })
+        };
+        let container = self.canvas.container_of(&el).filter(|c| c.kind.is_container());
+        let container = container.map(|c| (c.id.clone(), tf("In: {name}", &[("name", &item(c))])));
+        let board = |inner: &Element| {
+            let cell = el.grid.cell_at(el.rect(), inner.rect().center()).filter(|_| el.kind == Kind::Grid);
+            cell.map(|cell| format!("{}  ", crate::grid::cell_name(cell))).unwrap_or_default()
+        };
+        // A drawing has many strokes: they say nothing in a list.
+        let contents: Vec<(String, String)> = self
+            .canvas
+            .contents_of(&el.id)
+            .into_iter()
+            .filter(|inner| inner.kind != Kind::Stroke)
+            .map(|inner| (inner.id.clone(), board(inner) + &item(inner)))
+            .collect();
+        let mut edited = el.clone();
+        let mut pick = None;
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("element-settings"))
+            .order(egui::Order::Middle)
+            .fixed_pos(egui::pos2(x, spot.top()))
+            .constrain_to(room)
+            .show(ctx, |ui| {
+                let p = pal(ui);
+                let frame = Frame::new()
+                    .fill(p.window)
+                    .stroke(Stroke::new(1.0, p.border))
+                    .corner_radius(8)
+                    .inner_margin(Margin::same(10));
+                frame.show(ui, |ui| {
+                    ui.set_width(WIDTH);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(t(el.kind.label())).size(13.0).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button(icons::X).on_hover_text(t("Hide until you click it again")).clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    if let Some((id, name)) = &container {
+                        if ui.add(egui::Button::new(RichText::new(name).size(12.0)).truncate()).clicked() {
+                            pick = Some(id.clone());
+                        }
+                    }
+                    widget_settings(ui, &mut edited);
+                    if !contents.is_empty() {
+                        ui.separator();
+                        ui.label(RichText::new(t("Inside it")).size(11.5).color(p.text_weak));
+                        ScrollArea::vertical().max_height(150.0).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (id, name) in &contents {
+                                if theme::list_row(ui, name, false, 0.0, false).clicked() {
+                                    pick = Some(id.clone());
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+        if edited != el {
+            self.canvas.update_element(&mut self.book, &page, &edited);
+        }
+        if let Some(id) = pick {
+            self.canvas.selection = vec![id];
+        }
+        if close {
+            self.settings_closed = Some(el.id);
+        }
     }
 
     // ------------------------------------------------------------ title bar
@@ -2244,4 +2303,71 @@ fn delete_section_dialog(outline: &[Chapter], section: &Chapter) -> Dialog {
 /// Keep collaborator names readable on the dark panel.
 fn adapt_name(c: Color32, dark: bool) -> Color32 {
     if dark { c.lerp_to_gamma(Color32::WHITE, 0.35) } else { c }
+}
+
+/// The settings of a widget or grid that are there to change.
+fn widget_settings(ui: &mut Ui, el: &mut Element) {
+    let p = pal(ui);
+    let name = |ui: &mut Ui, text: &str| ui.label(RichText::new(text).size(11.5).color(p.text_weak));
+    if el.kind == Kind::Grid {
+        let most = crate::grid::MOST_CELLS;
+        ui.horizontal(|ui| {
+            name(ui, t("Cells"));
+            let count = |ui: &mut Ui, n: &mut u16, tip: &str| {
+                ui.add(egui::DragValue::new(n).range(1..=most).speed(0.08)).on_hover_text(tip);
+            };
+            count(ui, &mut el.grid.cols, t("Columns"));
+            ui.label("×");
+            count(ui, &mut el.grid.rows, t("Rows"));
+        });
+        theme::checkbox(ui, &mut el.grid.names, t("Cell names (A1, B2)"));
+        let size = el.grid.cell_size(el.rect());
+        let even = (size.x - size.y).abs() < 0.5;
+        if ui.add_enabled_ui(!even, |ui| theme::button(ui, t("Make the cells square"))).inner.clicked() {
+            // Around the top left corner, whichever way it was drawn.
+            let r = el.rect();
+            let side = (size.x * size.y).sqrt();
+            (el.x, el.y) = (r.left(), r.top());
+            (el.w, el.h) = (side * el.grid.cols as f32, side * el.grid.rows as f32);
+        }
+        ui.label(RichText::new(t("The paint bucket colours single cells.")).size(11.0).color(p.text_weak));
+        return;
+    }
+    if el.kind.has_text() {
+        name(ui, match el.kind {
+            Kind::UiTabs => t("Tabs, separated by commas"),
+            kind if kind.is_container() => t("Title"),
+            _ => t("Text"),
+        });
+        ui.add(TextEdit::singleline(&mut el.text).desired_width(f32::INFINITY));
+    }
+    if el.kind.is_switch() {
+        let mut on = el.value >= 0.5;
+        let label = match el.kind {
+            Kind::UiToggle => t("On"),
+            Kind::UiRadio => t("Selected"),
+            _ => t("Checked"),
+        };
+        theme::checkbox(ui, &mut on, label);
+        el.value = if on { 1.0 } else { 0.0 };
+    }
+    if el.kind.is_level() {
+        let before = (el.value * 100.0).round();
+        let mut percent = before;
+        ui.add(egui::Slider::new(&mut percent, 0.0..=100.0).suffix("%"));
+        if percent != before {
+            el.value = percent / 100.0;
+        }
+    }
+    if el.kind == Kind::UiTabs {
+        name(ui, t("Selected tab"));
+        let tabs: Vec<String> =
+            el.text.split(',').map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned).collect();
+        for (i, tab) in tabs.iter().enumerate() {
+            if ui.radio(el.value.round() as usize == i, tab).clicked() {
+                el.value = i as f32;
+            }
+        }
+    }
+    theme::checkbox(ui, &mut el.disabled, t("Disabled"));
 }
