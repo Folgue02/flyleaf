@@ -1054,10 +1054,12 @@ impl Editor {
                         ui.close();
                     }
                 };
+                let mut none = false;
                 if fill {
                     ui.horizontal(|ui| {
                         pick(ui, None, t("No fill"));
-                        ui.label(t("No fill"));
+                        let words = egui::Label::new(t("No fill")).selectable(false).sense(egui::Sense::click());
+                        none = ui.add(words).clicked();
                     });
                 }
                 for row in COLORS {
@@ -1074,6 +1076,10 @@ impl Editor {
                             pick(ui, Some(rgb3(*c)), swatch_tip);
                         }
                     });
+                }
+                if none {
+                    style = Some(Style::Fill(None));
+                    ui.close();
                 }
                 if fill {
                     ui.separator();
