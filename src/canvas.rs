@@ -215,6 +215,8 @@ struct Editing {
     id: String,
     buf: String,
     focus: bool,
+    /// Keys that wait for the next frame, see `markdown_keys`.
+    held: Vec<egui::Event>,
 }
 
 pub struct RemoteCursor {
@@ -333,6 +335,8 @@ pub struct Canvas {
     /// The last thing found out for the bucket's cursor, and for which state
     /// of which page.
     poured: Option<(u64, String, Pour)>,
+    /// The lines that show what the current drag lines up with.
+    guides: Vec<[Pos2; 2]>,
 }
 
 impl Default for Canvas {
@@ -364,6 +368,7 @@ impl Default for Canvas {
             textures: HashMap::new(),
             last_rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)),
             poured: None,
+            guides: Vec::new(),
         }
     }
 }
@@ -1272,7 +1277,7 @@ impl Canvas {
         self.selection = vec![el.id.clone()];
         self.tool = Tool::Select;
         if kind.is_paper() {
-            self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true });
+            self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true, held: Vec::new() });
         }
     }
 
@@ -1360,7 +1365,7 @@ impl Canvas {
         book.put_element(page, &el);
         self.commit(book, page);
         self.selection = vec![el.id.clone()];
-        self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true });
+        self.editing = Some(Editing { id: el.id, buf: String::new(), focus: true, held: Vec::new() });
         self.tool = Tool::Select;
     }
 
@@ -1539,7 +1544,81 @@ impl Canvas {
         ids
     }
 
+    /// Pull what is being moved or resized into line with what is around it,
+    /// when it is close, and note the guides that show it.
+    fn line_up(&mut self, snap: bool, visible: Rect) {
+        self.guides.clear();
+        if !snap {
+            return;
+        }
+        let (parent, ids) = match &self.drag {
+            Drag::Move { start, cur, ids, free } if start != cur => {
+                // The first one that is not inside another one that moves too.
+                let first = ids.iter().filter_map(|id| self.find(id)).find(|el| !ids.contains(&el.parent));
+                let parent = first.filter(|_| !free).map(|el| el.parent.clone()).unwrap_or_default();
+                (parent, ids.clone())
+            }
+            Drag::Resize { orig, .. } if !orig.kind.is_linear() => {
+                (orig.parent.clone(), self.with_contents(std::slice::from_ref(&orig.id)))
+            }
+            _ => return,
+        };
+        // Neighbours in the same place, and that place itself. Handwriting
+        // and lines have no sides worth lining up with.
+        let targets: Vec<Rect> = self
+            .elements
+            .iter()
+            .filter(|el| el.parent == parent || el.id == parent)
+            .filter(|el| !ids.contains(&el.id) && el.kind != Kind::Stroke && !el.kind.is_linear())
+            .map(|el| el.rect())
+            .filter(|r| r.intersects(visible))
+            .collect();
+        let reach = SNAP / self.zoom;
+        let mut guides = Vec::new();
+        match &self.drag {
+            Drag::Move { start, cur, ids, free } => {
+                let rects = ids.iter().filter_map(|id| self.find(id)).map(|el| el.rect());
+                let Some(bounds) = rects.reduce(|a, b| a.union(b)) else { return };
+                let moving = bounds.translate(*cur - *start);
+                let by = vec2(
+                    snap_by(&sides(moving, 0), &targets, 0, reach),
+                    snap_by(&sides(moving, 1), &targets, 1, reach),
+                );
+                let mut delta = *cur + by - *start;
+                if !free {
+                    delta = self.confined_delta(delta, ids);
+                }
+                let moved = bounds.translate(delta);
+                for axis in 0..2 {
+                    guides.extend(guides_for(moved, &sides(moved, axis), &targets, axis));
+                }
+                let to = *start + delta;
+                if let Drag::Move { cur, .. } = &mut self.drag {
+                    *cur = to;
+                }
+            }
+            Drag::Resize { handle, orig, cur } => {
+                // The height of a picture follows from its width.
+                let axes = if orig.kind == Kind::Image { 0..1 } else { 0..2 };
+                let mut to = *cur;
+                for axis in axes.clone() {
+                    to[axis] += snap_by(&[(cur[axis], false)], &targets, axis, reach);
+                }
+                let shown = self.resized_in(orig, *handle, to).rect();
+                for axis in axes {
+                    guides.extend(guides_for(shown, &[(to[axis], false)], &targets, axis));
+                }
+                if let Drag::Resize { cur, .. } = &mut self.drag {
+                    *cur = to;
+                }
+            }
+            _ => {}
+        }
+        self.guides = guides;
+    }
+
     fn finish_drag(&mut self, painter: &Painter, book: &mut Book, page: &str, shift: bool) {
+        self.guides.clear();
         match std::mem::replace(&mut self.drag, Drag::None) {
             Drag::None => {}
             Drag::Draw(points) => self.create_stroke(book, page, points),
@@ -1809,6 +1888,9 @@ impl Canvas {
                         }
                         Drag::None => {}
                     }
+                    // Holding Ctrl leaves things exactly where they are put.
+                    let snap = !ctx.input(|i| i.modifiers.command);
+                    self.line_up(snap, Rect::from_min_max(view.w(rect.min), view.w(rect.max)));
                     if let Some(id) = erase {
                         book.delete_element(page, &id);
                         self.elements.retain(|e| e.id != id);
@@ -1961,7 +2043,7 @@ impl Canvas {
             Some(MenuAction::Delete) => self.delete_selection(book, page),
             Some(MenuAction::EditText) => {
                 if let Some(el) = self.find(&self.selection[0]).cloned() {
-                    self.editing = Some(Editing { id: el.id, buf: el.text, focus: true });
+                    self.editing = Some(Editing { id: el.id, buf: el.text, focus: true, held: Vec::new() });
                 }
             }
             None => {}
@@ -2096,6 +2178,11 @@ impl Canvas {
             _ => {}
         }
 
+        for line in &self.guides {
+            let line = line.map(|at| view.s(at));
+            painter.line_segment(line, Stroke::new(1.0, Color32::from_rgb(0xF2, 0x3D, 0x8C)));
+        }
+
         for cursor in cursors {
             paint_cursor(&painter, view.s(cursor.pos), &cursor.name, cursor.color);
         }
@@ -2144,7 +2231,7 @@ impl Canvas {
                         size
                     };
                     let id = Id::unique(("flyleaf-text", &edit.id));
-                    let styled = el.kind == Kind::Doc && markdown_keys(ui.ctx(), id, &mut edit.buf);
+                    let styled = el.kind == Kind::Doc && markdown_keys(ui.ctx(), id, &mut edit.buf, &mut edit.held);
                     let editor = TextEdit::multiline(&mut edit.buf)
                         .id(id)
                         .frame(egui::Frame::NONE)
@@ -2328,7 +2415,7 @@ impl Canvas {
             if let Some(el) = self.find(&id).cloned() {
                 if el.kind.has_text() {
                     self.selection = vec![id];
-                    self.editing = Some(Editing { id: el.id, buf: el.text, focus: true });
+                    self.editing = Some(Editing { id: el.id, buf: el.text, focus: true, held: Vec::new() });
                 }
             }
         }
@@ -2396,42 +2483,118 @@ fn paint_label(painter: &Painter, area: Rect, text: &str, size: f32, color: Colo
     painter.with_clip_rect(area.expand(2.0).intersect(painter.clip_rect())).galley(pos, galley, color);
 }
 
-/// The keys for writing in a formatted note: Tab, Shift+Tab, and Ctrl+B and
-/// Ctrl+I. Returns whether they changed the text.
-fn markdown_keys(ctx: &egui::Context, id: Id, text: &mut String) -> bool {
+/// The keys for writing in a formatted note: Tab, Enter and Backspace in lists,
+/// Ctrl+B and Ctrl+I. Returns whether they changed the text.
+fn markdown_keys(ctx: &egui::Context, id: Id, text: &mut String, held: &mut Vec<egui::Event>) -> bool {
+    use egui::Event;
     use egui::text::{CCursor, CCursorRange};
-    if !ctx.memory(|m| m.has_focus(id)) {
-        return false;
-    }
-    let pressed = ctx.input_mut(|i| {
-        let mut pressed = Vec::new();
-        for (modifiers, key, edit) in [
-            (egui::Modifiers::SHIFT, Key::Tab, markdown::Edit::Outdent),
-            (egui::Modifiers::NONE, Key::Tab, markdown::Edit::Indent),
-            (egui::Modifiers::COMMAND, Key::B, markdown::Edit::Bold),
-            (egui::Modifiers::COMMAND, Key::I, markdown::Edit::Italic),
-        ] {
-            for _ in 0..i.count_and_consume_key(modifiers, key) {
-                pressed.push(edit);
+    use markdown::Edit;
+    let ours = |event: &Event| match event {
+        Event::Key { key, pressed: true, modifiers, .. } if !modifiers.alt => {
+            match (key, modifiers.command, modifiers.shift) {
+                (Key::Tab, false, true) => Some(Edit::Outdent),
+                (Key::Tab, false, false) => Some(Edit::Indent),
+                (Key::Enter, false, false) => Some(Edit::Enter),
+                (Key::Backspace, false, false) => Some(Edit::Back),
+                (Key::B, true, false) => Some(Edit::Bold),
+                (Key::I, true, false) => Some(Edit::Italic),
+                _ => None,
             }
         }
-        pressed
-    });
-    if pressed.is_empty() {
+        _ => None,
+    };
+    let typing = |event: &Event| {
+        matches!(event, Event::Key { pressed: true, .. } | Event::Text(_) | Event::Paste(_) | Event::Cut | Event::Copy | Event::Ime(_))
+    };
+    if !ctx.memory(|m| m.has_focus(id)) {
+        held.clear();
         return false;
     }
+    let mut events = ctx.input_mut(|i| std::mem::take(&mut i.events));
+    events.splice(0..0, held.drain(..));
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
-    let end = text.chars().count();
-    let picked = state.cursor.char_range().map_or(end..end, |range| {
-        let range = range.as_sorted_char_range();
-        usize::from(range.start)..usize::from(range.end)
-    });
     let before = text.clone();
-    let picked = pressed.into_iter().fold(picked, |picked, edit| markdown::edit(text, picked, edit));
-    let range = CCursorRange::two(CCursor::new(picked.start), CCursor::new(picked.end));
-    state.cursor.set_char_range(Some(range));
+    let mut rest = Vec::new();
+    let mut busy = false;
+    for event in events {
+        // What is typed fast can arrive all at once. Keys that come after
+        // something the text field handles wait until it has done so.
+        if typing(&event) && (!held.is_empty() || (busy && ours(&event).is_some())) {
+            held.push(event);
+            continue;
+        }
+        if let Some(edit) = ours(&event) {
+            let end = text.chars().count();
+            let picked = state.cursor.char_range().map_or(end..end, |range| {
+                let range = range.as_sorted_char_range();
+                usize::from(range.start)..usize::from(range.end)
+            });
+            if let Some(picked) = markdown::edit(text, picked, edit) {
+                let range = CCursorRange::two(CCursor::new(picked.start), CCursor::new(picked.end));
+                state.cursor.set_char_range(Some(range));
+                continue;
+            }
+        }
+        busy |= typing(&event);
+        rest.push(event);
+    }
+    ctx.input_mut(|i| i.events = rest);
+    if !held.is_empty() {
+        ctx.request_repaint();
+    }
     state.store(ctx, id);
     *text != before
+}
+
+/// How close, on screen, something has to come to line up with another.
+const SNAP: f32 = 6.0;
+
+/// The sides of a rectangle along one axis (0 across, 1 down), and its middle.
+fn sides(r: Rect, axis: usize) -> [(f32, bool); 3] {
+    [(r.min[axis], false), (r.max[axis], false), (r.center()[axis], true)]
+}
+
+/// How far to move so that one of `lines` meets the closest line of `targets`.
+/// Sides line up with sides, and middles with middles.
+fn snap_by(lines: &[(f32, bool)], targets: &[Rect], axis: usize, reach: f32) -> f32 {
+    let mut best: Option<f32> = None;
+    for target in targets {
+        for (to, to_middle) in sides(*target, axis) {
+            for (from, middle) in lines {
+                let by = to - from;
+                if *middle == to_middle && by.abs() <= reach && best.is_none_or(|best| by.abs() < best.abs()) {
+                    best = Some(by);
+                }
+            }
+        }
+    }
+    best.unwrap_or(0.0)
+}
+
+/// The guides for the `lines` of `moving` that meet a line of `targets`.
+fn guides_for(moving: Rect, lines: &[(f32, bool)], targets: &[Rect], axis: usize) -> Vec<[Pos2; 2]> {
+    let mut guides: Vec<([Pos2; 2], bool)> = Vec::new();
+    for (at, middle) in lines {
+        let meets = |target: &&Rect| {
+            sides(**target, axis).iter().any(|(to, to_middle)| to_middle == middle && (to - at).abs() < 0.05)
+        };
+        let mut span: Option<Rect> = None;
+        for target in targets.iter().filter(meets) {
+            span = Some(span.unwrap_or(moving).union(*target));
+        }
+        if let Some(span) = span {
+            let line = if axis == 0 {
+                [pos2(*at, span.top()), pos2(*at, span.bottom())]
+            } else {
+                [pos2(span.left(), *at), pos2(span.right(), *at)]
+            };
+            guides.push((line, *middle));
+        }
+    }
+    // The middle says nothing new when the sides line up already.
+    let by_side = guides.iter().any(|(_, middle)| !middle);
+    guides.retain(|(_, middle)| !(by_side && *middle));
+    guides.into_iter().map(|(line, _)| line).collect()
 }
 
 /// Room between the edge of a formatted note and its text.

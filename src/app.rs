@@ -193,9 +193,24 @@ impl App {
         self.dialog = Some(Dialog::Message { title: title.to_owned(), text: text.into() });
     }
 
+    /// Remember where the open book is being left.
+    fn remember_place(&mut self) {
+        if let Some((editor, left)) = self.editor.as_ref().and_then(|e| Some((e, e.place()?))) {
+            self.library.leave(&editor.book.id, left);
+        }
+    }
+
+    fn show_editor(&mut self, mut editor: Editor) {
+        self.remember_place();
+        if let Some(left) = self.library.left(&editor.book.id) {
+            editor.return_to(left);
+        }
+        self.editor = Some(Box::new(editor));
+    }
+
     fn open_book(&mut self, id: &str) {
         match Book::load(id) {
-            Ok(book) => self.editor = Some(Box::new(Editor::new(book, None, Vec::new()))),
+            Ok(book) => self.show_editor(Editor::new(book, None, Vec::new())),
             Err(e) => self.message(t("Could not open the book"), e.to_string()),
         }
     }
@@ -322,6 +337,7 @@ impl App {
     }
 
     fn close_editor(&mut self) {
+        self.remember_place();
         // Dropping the editor saves the book and ends any session.
         self.editor = None;
         self.books = book::list_books();
@@ -381,7 +397,7 @@ impl App {
         self.library.joined(&book.id);
         // Where the book is found after leaving.
         self.folder = self.library.place(&book.id).to_owned();
-        self.editor = Some(Box::new(Editor::new(book, Some(session), chat)));
+        self.show_editor(Editor::new(book, Some(session), chat));
         Ok(())
     }
 
@@ -611,7 +627,7 @@ impl App {
                 match created {
                     Ok(book) => {
                         self.library.put(&Item::Book(book.id.clone()), &self.folder);
-                        self.editor = Some(Box::new(Editor::new(book, None, Vec::new())));
+                        self.show_editor(Editor::new(book, None, Vec::new()));
                     }
                     Err(e) => self.message(t("Could not create the book"), e.to_string()),
                 }
@@ -1316,6 +1332,12 @@ fn book_card(
         }
     });
     action
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.remember_place();
+    }
 }
 
 impl eframe::App for App {

@@ -18,6 +18,7 @@ use crate::commands::{self, Command};
 use crate::finder::Entry;
 use crate::fit::{Part, Show, fit};
 use crate::i18n::{t, tf};
+use crate::library::Left;
 use crate::net::{ChatLine, Msg, NetEvent, Session};
 use crate::picker::Picker;
 use crate::settings::Settings;
@@ -1580,6 +1581,22 @@ impl Editor {
             (0, self.recent.iter().position(|id| id == &entry.value).unwrap_or(usize::MAX))
         });
         entries
+    }
+
+    /// What is on screen, to come back to later.
+    pub fn place(&self) -> Option<Left> {
+        let Canvas { pan, zoom, .. } = self.canvas;
+        Some(Left { page: self.page.clone()?, pan: pan.into(), zoom })
+    }
+
+    /// Go back to where the book was left, if that page is still there.
+    pub fn return_to(&mut self, left: &Left) {
+        self.go_to(&left.page);
+        let sound = left.pan.iter().chain([&left.zoom]).all(|n| n.is_finite());
+        if sound && self.page.as_ref() == Some(&left.page) {
+            self.canvas.pan = left.pan.into();
+            self.canvas.zoom = left.zoom.clamp(0.1, 8.0);
+        }
     }
 
     /// Go to a page and show where it is in the outline.

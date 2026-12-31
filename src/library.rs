@@ -40,6 +40,16 @@ pub struct Library {
     places: BTreeMap<String, String>,
     /// The books that came from somebody else.
     joined: BTreeSet<String>,
+    /// Where each book was left.
+    left: BTreeMap<String, Left>,
+}
+
+/// The page that was open, and what part of it was on screen.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Left {
+    pub page: String,
+    pub pan: [f32; 2],
+    pub zoom: f32,
 }
 
 fn path() -> PathBuf {
@@ -203,9 +213,20 @@ impl Library {
         self.save();
     }
 
+    pub fn left(&self, book: &str) -> Option<&Left> {
+        self.left.get(book)
+    }
+
+    pub fn leave(&mut self, book: &str, left: Left) {
+        if self.left.get(book) != Some(&left) {
+            self.left.insert(book.to_owned(), left);
+            self.save();
+        }
+    }
+
     /// Forget a book that was deleted.
     pub fn forget(&mut self, book: &str) {
-        if self.places.remove(book).is_some() | self.joined.remove(book) {
+        if self.places.remove(book).is_some() | self.joined.remove(book) | self.left.remove(book).is_some() {
             self.save();
         }
     }

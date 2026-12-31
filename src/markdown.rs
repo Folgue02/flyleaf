@@ -242,16 +242,184 @@ pub fn toggle(text: &str, line: usize) -> String {
 pub enum Edit {
     Indent,
     Outdent,
+    /// Enter, which goes on with a list.
+    Enter,
+    /// Backspace, which takes away the sign of an empty list item.
+    Back,
     Bold,
     Italic,
 }
 
+/// What starts a list item.
+#[derive(Clone, PartialEq, Debug)]
+enum Sign {
+    Plain(char),
+    Number(u32, char),
+    Task(char),
+}
+
+impl Sign {
+    /// The sign of the item after this one.
+    fn next(&self) -> Sign {
+        match self {
+            Sign::Number(n, dot) => Sign::Number(n.saturating_add(1), *dot),
+            other => other.clone(),
+        }
+    }
+
+    /// The same kind of sign, at the start of a list.
+    fn first(&self) -> Sign {
+        match self {
+            Sign::Number(_, dot) => Sign::Number(1, *dot),
+            other => other.clone(),
+        }
+    }
+
+    fn write(&self) -> String {
+        match self {
+            Sign::Plain(sign) => format!("{sign} "),
+            Sign::Number(n, dot) => format!("{n}{dot} "),
+            Sign::Task(sign) => format!("{sign} [ ] "),
+        }
+    }
+}
+
+/// A line that is a list item.
+struct ListItem {
+    /// The spaces before it.
+    indent: usize,
+    sign: Sign,
+    /// Where its text starts, in characters.
+    body: usize,
+}
+
+fn item(line: &str) -> Option<ListItem> {
+    let rest = line.trim_start();
+    let indent = line.chars().count() - rest.chars().count();
+    let (mark, after) = rest.split_once(' ')?;
+    let sign = match kind_of(rest).0 {
+        Kind::Rule => return None,
+        // Without anything after it, the sign still counts.
+        Kind::Bullet | Kind::Paragraph if ["-", "*", "+"].contains(&mark) => Sign::Plain(mark.chars().next()?),
+        Kind::Task(_) => Sign::Task(mark.chars().next()?),
+        Kind::Number(_) | Kind::Paragraph => {
+            let dot = mark.chars().last().filter(|c| ['.', ')'].contains(c))?;
+            Sign::Number(mark[..mark.len() - 1].parse().ok()?, dot)
+        }
+        _ => return None,
+    };
+    let mut text = after.trim_start();
+    if matches!(sign, Sign::Task(_)) {
+        text = text[text.find(']')? + 1..].trim_start();
+    }
+    Some(ListItem { indent, sign, body: line.chars().count() - text.chars().count() })
+}
+
+/// The sign that goes on with the list at this depth above line `at`, if
+/// there is one.
+fn sign_at(lines: &[String], at: usize, indent: usize) -> Option<Sign> {
+    for line in lines[..at].iter().rev() {
+        let above = item(line)?;
+        if above.indent == indent {
+            return Some(above.sign.next());
+        }
+        if above.indent < indent {
+            return None;
+        }
+    }
+    None
+}
+
+/// Count on after line `at` of a numbered list.
+fn renumber(lines: &mut [String], at: usize) {
+    let Some(ListItem { indent, sign: mut last @ Sign::Number(..), .. }) = item(&lines[at]) else { return };
+    for line in &mut lines[at + 1..] {
+        let Some(found) = item(line) else { return };
+        if found.indent > indent {
+            continue;
+        }
+        let (Sign::Number(old, _), Sign::Number(before, _)) = (&found.sign, &last) else { return };
+        // Already right, or left out on purpose.
+        if found.indent < indent || old > before {
+            return;
+        }
+        last = last.next();
+        let rest: String = line.chars().skip(found.body).collect();
+        *line = format!("{}{}{rest}", " ".repeat(indent), last.write());
+    }
+}
+
+/// What the keys do to a list item. `None` when it is nothing special.
+fn edit_list(text: &mut String, cursor: usize, edit: Edit) -> Option<usize> {
+    let mut lines: Vec<String> = text.split('\n').map(str::to_owned).collect();
+    let mut at = 0;
+    let mut column = cursor;
+    while column > lines.get(at)?.chars().count() {
+        column -= lines[at].chars().count() + 1;
+        at += 1;
+    }
+    if lines[..at].iter().filter(|line| line.trim_start().starts_with("```")).count() % 2 == 1 {
+        return None;
+    }
+    let ListItem { indent, sign, body } = item(&lines[at])?;
+    if column < body {
+        return None;
+    }
+    let content: String = lines[at].chars().skip(body).collect();
+    let empty = content.trim().is_empty();
+    // The item with another sign, and the cursor right after it.
+    let moved = |lines: &mut Vec<String>, indent: usize, sign: Sign| {
+        let start = " ".repeat(indent) + &sign.write();
+        let column = start.chars().count();
+        lines[at] = start + &content;
+        renumber(lines, at);
+        column
+    };
+    match edit {
+        Edit::Enter if !empty => {
+            let before: String = lines[at].chars().take(column).collect();
+            let after: String = lines[at].chars().skip(column).collect();
+            let start = " ".repeat(indent) + &sign.next().write();
+            lines[at] = before;
+            at += 1;
+            column = start.chars().count();
+            lines.insert(at, start + after.trim_start());
+            renumber(&mut lines, at);
+        }
+        // An empty item is the end of the list, one level at a time.
+        Edit::Enter | Edit::Outdent if empty && indent > 0 => {
+            let outer = lines[..at].iter().rev().map_while(|line| item(line)).map(|i| i.indent).find(|i| *i < indent);
+            let outer = outer.unwrap_or(0);
+            let sign = sign_at(&lines, at, outer).unwrap_or(sign.first());
+            column = moved(&mut lines, outer, sign);
+        }
+        Edit::Enter | Edit::Back if empty => {
+            lines[at].clear();
+            column = 0;
+        }
+        Edit::Indent if empty || column == body => {
+            let sign = sign_at(&lines, at, indent + 2).unwrap_or(sign.first());
+            column = moved(&mut lines, indent + 2, sign);
+        }
+        _ => return None,
+    }
+    let cursor = lines[..at].iter().map(|line| line.chars().count() + 1).sum::<usize>() + column;
+    *text = lines.join("\n");
+    Some(cursor)
+}
+
 /// Change what is selected in `text`, counted in characters, and return what
-/// is selected afterwards.
-pub fn edit(text: &mut String, picked: Range<usize>, edit: Edit) -> Range<usize> {
+/// is selected afterwards. `None` when the key only does what it always does.
+pub fn edit(text: &mut String, picked: Range<usize>, edit: Edit) -> Option<Range<usize>> {
+    if picked.is_empty() {
+        if let Some(cursor) = edit_list(text, picked.start, edit) {
+            return Some(cursor..cursor);
+        }
+    }
     let mut chars: Vec<char> = text.chars().collect();
     let Range { mut start, mut end } = picked.start.min(chars.len())..picked.end.min(chars.len());
     match edit {
+        Edit::Enter | Edit::Back => return None,
         Edit::Indent if !chars[start..end].contains(&'\n') => {
             chars.splice(start..end, [' ', ' ']);
             start += 2;
@@ -309,7 +477,7 @@ pub fn edit(text: &mut String, picked: Range<usize>, edit: Edit) -> Range<usize>
         }
     }
     *text = chars.into_iter().collect();
-    start..end
+    Some(start..end)
 }
 
 /// How much larger a heading is than the text.
@@ -602,7 +770,7 @@ mod tests {
         let at = |sign| text.chars().filter(|c| *c == sign || sign == '[' || *c != '[').position(|c| c == sign).unwrap();
         let (start, end) = (at('['), at(']'));
         let mut text = text.replace(['[', ']'], "");
-        let picked = edit(&mut text, start..end, change);
+        let Some(picked) = edit(&mut text, start..end, change) else { return "as always".to_owned() };
         let mut chars: Vec<char> = text.chars().collect();
         chars.insert(picked.end, ']');
         chars.insert(picked.start, '[');
@@ -641,6 +809,42 @@ mod tests {
         ] {
             assert_eq!(keyed(text, key), after, "{text}");
         }
+    }
+
+    #[test]
+    fn list_keys() {
+        for (text, key, after) in [
+            ("- a[]", Edit::Enter, "- a\n- []"),
+            ("* a[]b", Edit::Enter, "* a\n* []b"),
+            ("  - [x] a[]", Edit::Back, "as always"),
+            ("- a\n- []", Edit::Enter, "- a\n[]"),
+            ("- a\n- []", Edit::Back, "- a\n[]"),
+            ("- a\n  - b[]", Edit::Enter, "- a\n  - b\n  - []"),
+            ("- a\n  - b\n  - []", Edit::Enter, "- a\n  - b\n- []"),
+            ("1. a\n  - b\n  - []", Edit::Enter, "1. a\n  - b\n2. []"),
+            ("1. a\n2. []", Edit::Indent, "1. a\n  1. []"),
+            ("1. a\n  1. b\n  2. []", Edit::Outdent, "1. a\n  1. b\n2. []"),
+            ("1. a\n  1. b\n2. []", Edit::Indent, "1. a\n  1. b\n  2. []"),
+            ("1. a[]\n2. b\n  - x\n3. c", Edit::Enter, "1. a\n2. []\n3. b\n  - x\n4. c"),
+            ("9) a[]", Edit::Enter, "9) a\n10) []"),
+            ("- a\n- []b", Edit::Indent, "- a\n  - []b"),
+            ("[]- a", Edit::Enter, "as always"),
+            ("text[]", Edit::Enter, "as always"),
+            ("text []", Edit::Back, "as always"),
+            ("---[]", Edit::Enter, "as always"),
+            ("- - -[]", Edit::Enter, "as always"),
+            ("-[]", Edit::Enter, "as always"),
+            ("2024 was[]", Edit::Enter, "as always"),
+            ("```\n- a[]", Edit::Enter, "as always"),
+        ] {
+            assert_eq!(keyed(text, key), after, "{text}");
+        }
+        // The brackets of a task would be mixed up with the selection.
+        let mut text = "- [x] a".to_owned();
+        assert_eq!(edit(&mut text, 7..7, Edit::Enter), Some(14..14));
+        assert_eq!(text, "- [x] a\n- [ ] ");
+        assert_eq!(edit(&mut text, 14..14, Edit::Enter), Some(8..8));
+        assert_eq!(text, "- [x] a\n");
     }
 
     #[test]
